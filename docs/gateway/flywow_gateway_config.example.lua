@@ -8,8 +8,8 @@
 --   1. 宿主 composition root 调用 skynet.newservice("flywow_gateway")。
 --   2. 宿主调用 skynet.call(gateway, "lua", "start", options)。
 --   3. flywow_gateway Service 只使用 start 参数，不 require 固定的宿主配置模块。
---   4. 本课程配置 table 与 start 参数直接合并、校验并复制。
---   5. Gateway 加载 descriptor_path、require registry_module，然后监听配置的地址和端口。
+--   4. Listener 规范化 start 参数，把配置传给各 Worker。
+--   5. Worker 加载 descriptor 和 Registry，全部就绪后由 Listener 绑定并启动监听。
 --
 -- 复制与启动示例：
 --   cp server/third_party/skynet-flywow/docs/gateway/flywow_gateway_config.example.lua \
@@ -27,7 +27,7 @@
 --   end
 --
 -- 运行时调用者和时机：
---   flywow_gateway Service 是本配置的唯一运行时读取者；每个 Service/Lua State 各自读取一次。
+--   宿主读取本文件并构造 start 参数。Listener 校验参数，各 Worker 使用 RPC 收到的本地配置。
 --   handler_service 是 start 调用方提供的运行时本地 Skynet 服务名，不能写入静态配置；宿主须预先注册该名称。
 --   start 返回 FlyWowResult；配置、协议产物、Native 依赖或监听失败时 ok=false，不发布 Gateway 就绪状态。
 --   当前没有配置热重载；修改文件后必须重启对应 Gateway Service。
@@ -65,6 +65,9 @@ return
     registry_module               = "gateway.protocol.protocol_registry_lesson_02",
     -- Envelope 协议兼容版本；Client、descriptor 和 registry 必须来自同一协议发布版本。
     protocol_version              = 4,
+
+    -- Worker 数量。缺省取 Skynet 的 thread，显式配置时可设为 1 到 thread。
+    -- worker_count               = 2,
 
     -- 当前 Gateway 实例的在线连接上限，包含尚未完成握手的连接；必须显式提供正整数。
     max_clients                   = 1024,

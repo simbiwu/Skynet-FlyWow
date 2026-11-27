@@ -1,7 +1,7 @@
 --- 职责：使用宿主提供的 lua-protobuf 完成 Gateway Envelope 和 command body 编解码。
 --- 边界：FlyWow Gateway Runtime Library；不读取 Socket、不调用业务 Service、不保存连接状态。
 --- 输入/输出：descriptor path + registry -> FlyWowResult<Lua table / Protobuf bytes>。
---- 生命周期：每个 Gateway Lua State 启动时加载一次 descriptor；codec 对象由当前 Service 独占。
+--- 生命周期：每个 Worker 启动时在自己的 Lua State 加载 descriptor 和 Registry。
 --- 不负责：不决定路由、不处理 TCP/WebSocket framing。
 local pb = require "pb"
 local flywow_result = require "flywow_result"
@@ -43,10 +43,10 @@ local function read_descriptor(descriptor_path)
     return flywow_result.success(descriptor_bytes)
 end
 
---- 初始化当前 Gateway Service 的协议表与 descriptor；只在 start 接受连接前调用。
+--- 初始化当前 Worker 的协议表和 descriptor，在 Listener 开始接纳前完成。
 --- codec_config.descriptor_path 指向构建产物；codec_config.registry 是构建生成的 registry。
 ---@param codec_config table Gateway start 提供的 descriptor_path 与 registry。
----@return FlyWowResult<integer> 成功 value 为命令数量；配置、文件、descriptor 无效时返回稳定错误。
+---@return FlyWowResult<nil> 成功表示协议定义已就绪。配置、文件或 descriptor 无效时返回稳定错误。
 function M.init(codec_config)
     if type(codec_config) ~= "table" then
         return flywow_result.failure(
@@ -71,7 +71,7 @@ function M.init(codec_config)
         return flywow_result.failure("GATEWAY_REGISTRY_INVALID", "gateway registry structure is invalid")
     end
 
-    -- Registry 骨架通过后逐项核对命令号与消息类型，并统计数量供后续 descriptor 校验使用。
+    -- 逐项核对命令号与消息类型，并拒绝空 Registry。
     local registered_command_count = 0 -- 用于拒绝没有任何可用命令的 Registry。
     for command_id, definition in pairs(candidate_registry.commands) do
         if type(command_id) ~= "number" or command_id % 1 ~= 0 or
@@ -114,7 +114,7 @@ function M.init(codec_config)
         )
     end
 
-    -- 直接遍历定义，按请求、响应顺序检查 descriptor；不再收集临时类型清单。
+    -- Registry 引用的请求和响应类型都必须在 descriptor 中存在。
     for _, definition in pairs(candidate_registry.commands) do
         local missing_type -- 当前定义首个缺失类型，用于保持原错误详情。
         if definition.request_type and pb.type(definition.request_type) == nil then

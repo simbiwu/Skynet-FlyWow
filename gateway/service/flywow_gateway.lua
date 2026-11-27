@@ -2,11 +2,8 @@
 --- 所有 Worker 初始化成功后才开始监听；停止时先关闭监听 fd，再通知 Worker 退出。
 local skynet = require "skynet"
 local flywow_result = require "flywow_result"
-local flywow_common = require "flywow_common"
-local gateway_common = require "flywow_gateway_common"
-local gateway_config = require "flywow_gateway_config"
+local gateway_config_module = require "flywow_gateway_config"
 local socket = require "skynet.socket"
-local websocket = require "http.websocket"
 
 local module_state =
 {
@@ -15,22 +12,22 @@ local module_state =
     listen_fd          = nil,        -- 监听 Socket fd；关闭后清空。
     next_connection_id = 0,          -- 单调递增连接标识；不复用为业务持久 ID。
     epoch              = nil,        -- 每次 Service 启动的新身份，隔离旧进程迟到响应。
-    connection_count   = 0,          -- 当前登记的连接数，包含握手中连接；用于 O(1) 判断 max_clients。
-    gateway_workers    = {}          -- 已就绪的 Worker handle；start 完成监听后交付，stop 取出并清空。
+    connection_count   = 0,          -- Listener 已占用的配额数，含待 Worker 接管及握手中的连接。
+    worker_handles    = {}          -- 已就绪的 Worker handle；start 完成监听后交付，stop 取出并清空。
 }
 
 local module_handler = {}
 
 --- 停止调用方交给本函数清理的 Worker；等待停止 RPC 时可能 yield。
----@param workers integer[] 待停止的 Worker handle，按创建顺序排列。
+---@param worker_handles integer[] 待停止的 Worker handle，按创建顺序排列。
 ---@return FlyWowResult<GatewayStopResult> 汇总各 Worker 的摘除数，失败时同时返回关闭错误数。
-local function stop_workers(workers)
+local function stop_workers(worker_handles)
     local closed_connections = 0 -- 各 Worker 在本次停机中摘除并提交关闭的连接总数。
     local error_count = 0 -- 统计连接关闭异常，以及无法取得停止 RPC 结果的 Worker。
     local first_error -- 首条错误诊断，供宿主排查。
 
-    for worker_index = #workers, 1, -1 do
-        local worker_handle = workers[worker_index] -- 本次等待完成清理的 Worker。
+    for worker_index = #worker_handles, 1, -1 do
+        local worker_handle = worker_handles[worker_index] -- 本次等待完成清理的 Worker。
         local call_ok, stop_result = pcall(skynet.call, worker_handle, "lua", "stop") -- 停止回复或 RPC 异常。
         local worker_error -- 当前 Worker 的 RPC 异常或关闭错误摘要。
 
@@ -87,7 +84,7 @@ local function on_accept(fd, peer)
     end
 
     local worker_index = fd % module_state.gateway_config.worker_count + 1
-    local worker_handle = module_state.gateway_workers[worker_index]
+    local worker_handle = module_state.worker_handles[worker_index]
 
     -- 连接编号由 Listener 分配，所有 Worker 使用同一套编号。
     module_state.next_connection_id = module_state.next_connection_id + 1
@@ -96,7 +93,7 @@ local function on_accept(fd, peer)
     -- 投递前占用配额，等待 Worker 接管的连接也计入全局上限。
     module_state.connection_count = module_state.connection_count + 1
     skynet.send(worker_handle, "lua", "accept_client", fd, peer, connection_id)
-   
+
 end
 
 --- 响应广播消息，将同一条业务消息异步转发给本 Gateway 的所有 Worker。
@@ -107,20 +104,19 @@ function module_handler.on_send_data(message)
         return
     end
 
-     -- 定向消息由持有连接的 Worker 处理，Listener 只接收全局广播。
-     if message.connection_id ~= 0 then
+    -- 定向消息由持有连接的 Worker 处理，Listener 只接收全局广播。
+    if message.connection_id ~= 0 then
         return
-     end
+    end
 
-     for _, worker_handle in ipairs(module_state.gateway_workers) do
+    for _, worker_handle in ipairs(module_state.worker_handles) do
         skynet.send(worker_handle, "lua", "send_data", message)
-     end
-
+    end
 end
 
---- 校验宿主配置，逐个创建并初始化 Worker，再绑定和启动监听 Socket。
+--- 规范化宿主配置，等全部 Worker 就绪后再绑定并启动监听。
 --- 仅 created 状态可启动；创建 Service、等待 Worker RPC 和启动监听均可能 yield。
----@param startup_config GatewayStartConfig 宿主提交的启动配置；Listener 使用监听地址和 Worker 数，Worker 使用同一份规范化配置初始化依赖。
+---@param startup_config GatewayStartConfig 宿主提交的启动配置；Listener 使用监听地址和 Worker 数，Worker 使用 RPC 解包后的规范化配置初始化本地依赖。
 ---@return FlyWowResult<GatewayStartResult> 成功时返回实际监听信息；失败时回收本次创建的 Worker 并返回启动错误。
 function module_handler.on_start(startup_config)
     if module_state.phase ~= "created" then
@@ -128,46 +124,47 @@ function module_handler.on_start(startup_config)
     end
 
     -- 在创建 Worker 或绑定端口前校验宿主配置。
-    local config_result = gateway_config.normalize_config(startup_config) -- 宿主配置的完整校验结果。
+    local config_result = gateway_config_module.normalize_config(startup_config) -- 宿主配置的完整校验结果。
     if not config_result.ok then
         return config_result
     end
 
-    local gateway_config = config_result.value -- 已验证副本；后续不再读取宿主可变 table。
+    -- normalize_config 成功时保证 value 是完整配置。
+    local gateway_config = config_result.value --[[@as GatewayConfig]]
 
     -- 在首次创建 Worker 前进入 starting，等待期间收到的重复 start 会被拒绝。
     module_state.gateway_config = gateway_config
     module_state.epoch = tostring(skynet.self()) .. ":" .. tostring(skynet.hpc())
     module_state.phase = "starting"
 
-    local workers = {} -- 本次启动创建的 Worker；监听就绪前由 start 负责回收。
+    local worker_handles = {} -- 本次启动创建的 Worker；监听就绪前由 start 负责回收。
 
     --- 回收本次启动创建的 Worker，并将原失败结果交给宿主。清理可能 yield。
     ---@param failure FlyWowResult<nil> 导致本次启动失败的结果。
     ---@return FlyWowResult<nil> 原失败结果。
     local function fail_start(failure)
-        stop_workers(workers)
+        stop_workers(worker_handles)
 
         -- 若 stop 已接手生命周期，由它更新最终阶段。
         if module_state.phase == "starting" then
-         module_state.phase = "stopped"
+            module_state.phase = "stopped"
         end
         return failure
     end
 
-    for worker_index = 1 , gateway_config.worker_count do
+    for worker_index = 1, gateway_config.worker_count do
         local create_ok, worker_handle = pcall(skynet.newservice, "flywow_gateway_worker")
-        if not create_ok  then
+        if not create_ok then
             return fail_start(flywow_result.failure(
-                 "GATEWAY_WORKER_CREATE_FAILED",
+                "GATEWAY_WORKER_CREATE_FAILED",
                 tostring(worker_handle),
                 { worker_index = worker_index } -- 标识启动循环中失败的 Worker。
             ))
         end
         -- 先保存 handle，Worker 初始化失败时也能通知这个 Service 退出。
-        workers[worker_index] = worker_handle
+        worker_handles[worker_index] = worker_handle
         local call_ok, start_result = pcall(skynet.call, worker_handle, "lua", "start", gateway_config, module_state.epoch)
-        
+
         if not call_ok then
             return fail_start(flywow_result.failure(
                 "GATEWAY_WORKER_START_FAILED",
@@ -179,7 +176,7 @@ function module_handler.on_start(startup_config)
             return fail_start(start_result)
         end
     end
-   
+
     -- 所有 Worker 就绪后才绑定端口；绑定抛错时回收本次创建的 Worker。
     local listen_ok, listen_fd, address, port = pcall( -- 绑定结果或原生异常；失败时保留诊断而不泄漏异常合同。
         socket.listen,
@@ -190,13 +187,13 @@ function module_handler.on_start(startup_config)
         return fail_start(flywow_result.failure("GATEWAY_LISTEN_FAILED", tostring(listen_fd)))
     end
 
-    -- listener 创建可能 yield；如果 stop 已改变阶段，释放本协程仍拥有的 fd。
+    -- socket.listen 可能 yield；如果 stop 已改变阶段，释放本协程仍拥有的 fd。
     if module_state.phase ~= "starting" then
         pcall(socket.close, listen_fd)
-         return fail_start(flywow_result.failure(
-        "GATEWAY_START_INTERRUPTED",
-        "gateway stopped while binding"
-    ))
+        return fail_start(flywow_result.failure(
+            "GATEWAY_START_INTERRUPTED",
+            "gateway stopped while binding"
+        ))
     end
 
     -- bind 完成后把 fd 所有权交给 Service 状态，供 stop 与启动失败路径清理。
@@ -218,20 +215,20 @@ function module_handler.on_start(startup_config)
         return fail_start(flywow_result.failure("GATEWAY_LISTENER_START_FAILED", tostring(failure)))
     end
 
-    -- socket.start 也可能 yield；只有本协程仍拥有 listener 且阶段未变化时才能发布 ready。
+    -- socket.start 可能 yield。若停止阶段已经开始，按当前 fd 所有权收尾。
     if module_state.phase ~= "starting" then
         if module_state.listen_fd == listen_fd then
             module_state.listen_fd = nil
             pcall(socket.close, listen_fd)
         end
         return fail_start(flywow_result.failure(
-        "GATEWAY_START_INTERRUPTED",
-        "gateway stopped while starting listener"
-    ))
+            "GATEWAY_START_INTERRUPTED",
+            "gateway stopped while starting listener"
+        ))
     end
 
     -- 监听就绪后交付 Worker 池，后续由 stop 统一回收。
-    module_state.gateway_workers = workers
+    module_state.worker_handles = worker_handles
     module_state.phase = "running"
     skynet.error(
         "FLYWOW_GATEWAY_READY transport=",
@@ -281,9 +278,9 @@ function module_handler.on_stop()
     end
 
     -- 等待 Worker 的停止回复前先取出池；关闭失败计入宿主收到的停止结果。
-    local workers = module_state.gateway_workers
-    module_state.gateway_workers = {}
-    local worker_stop_result = stop_workers(workers) -- 本轮 Worker 清理汇总，包含摘除数及可能的异常。
+    local worker_handles = module_state.worker_handles
+    module_state.worker_handles = {}
+    local worker_stop_result = stop_workers(worker_handles) -- 本轮 Worker 清理汇总，包含摘除数及可能的异常。
     local detached_count -- 各 Worker 本次摘除的连接总数，失败结果也携带已清理数量。
     if worker_stop_result.ok then
         detached_count = worker_stop_result.value.closed_connections
@@ -292,14 +289,14 @@ function module_handler.on_stop()
         close_error_count = close_error_count + worker_stop_result.details.close_error_count
         first_close_error = first_close_error or worker_stop_result.message
     end
-    
-   
+
+
     -- 停止阶段会尽力关闭全部 fd；底层任一关闭失败都通过单一稳定错误返回。
     module_state.phase = "stopped"
     if close_error_count > 0 then
         return flywow_result.failure(
             "GATEWAY_STOP_CLOSE_FAILED",
-            first_close_error,
+            first_close_error --[[@as string]],
             { close_error_count = close_error_count, closed_connections = detached_count }
         )
     else
@@ -321,7 +318,7 @@ end
 
 skynet.start(function()
     --- 服务命令合同：start 接收 GatewayStartConfig，send_data 接收出站消息 record，stop 不接收参数。
-    skynet.dispatch("lua", function(session, _source, command, argument)
+    skynet.dispatch("lua", function(session, _, command, argument)
         if command == "send_data" then
             module_handler.on_send_data(argument)
             return

@@ -3,7 +3,7 @@ local flywow_result = require "flywow_result"
 local M = {}
 
 --- 校验有界整数配置；调用方需要区分成功值与配置错误。
----@param config_value number|string|nil 宿主传入的候选配置值。
+---@param config_value any 未校验的宿主配置值。只接受指定范围内的 Lua 整数。
 ---@param config_name string 错误详情中指出的配置字段。
 ---@param min_value integer 合法范围下界，含端点。
 ---@param max_value integer 合法范围上界，含端点。
@@ -29,7 +29,7 @@ end
 
 --- 校验并复制宿主配置；运行期间 Gateway 不再读取调用方可变 table。
 ---@param startup_config GatewayStartConfig 宿主传入的完整启动配置；本函数只读取配置字段。
----@return FlyWowResult<GatewayStartConfig> 成功 value 为已验证副本；字段无效时返回 GATEWAY_CONFIG_INVALID。
+---@return FlyWowResult<GatewayConfig> 成功 value 为已验证副本；字段无效时返回 GATEWAY_CONFIG_INVALID。
 function M.normalize_config(startup_config)
     if type(startup_config) ~= "table" then
         return flywow_result.failure(
@@ -100,7 +100,8 @@ function M.normalize_config(startup_config)
             { field = "thread", value = tostring(node_thread_value) }
         )
     end
-    if worker_count == nil then-- Skynet 环境变量以字符串提供，因此先转成 Lua 整数再验证。
+    -- 只在缺省时使用 Node 线程数，显式值交给同一范围校验。
+    if worker_count == nil then
         worker_count = node_thread_count
     end
     local worker_count_result = M.validate_integer_config(

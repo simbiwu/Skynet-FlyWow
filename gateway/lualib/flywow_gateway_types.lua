@@ -4,6 +4,20 @@
 
 ---@alias GatewayTransport "tcp"|"websocket"
 
+---@class GatewayCryptoContext
+---@field close fun(self: GatewayCryptoContext) 清除 Native 握手资源。
+---@field verify fun(self: GatewayCryptoContext, proof: string): string|nil, table|nil 校验证明，返回 READY 或错误。
+
+--- 每条连接独占的握手状态，由 Worker 持有。
+---@class HandshakeContext
+---@field phase "hello"|"proof"|"confirm"|"ready"|"closed" 当前握手阶段。
+---@field started_ms integer 连接接纳时的单调毫秒读数，握手消息不会刷新。
+---@field crypto_context GatewayCryptoContext|nil HELLO 成功后保存的 Native 对象。confirm 或 close 释放对象持有的资源并清空引用。
+
+---@class HandshakeOutput
+---@field response_bytes string 当前阶段需写回客户端的完整握手消息。
+---@field needs_confirmation boolean true 表示 SERVER_READY 写成功后还须提交 ready。
+
 ---@class GatewayConnection
 ---@field handshake HandshakeContext 当前连接独占的握手状态。
 ---@field connection_id integer Gateway 单调递增逻辑连接编号。
@@ -36,6 +50,21 @@
 ---@field max_clients integer 宿主显式提供的实例接纳配额，正整数；包含尚未完成握手的连接。
 ---@field worker_count? integer Worker 数；缺省取当前 Node 的 thread，范围为 1 到 thread。
 
+--- 通过 normalize_config 校验的配置，默认值已经补齐。
+---@class GatewayConfig
+---@field host string 监听地址。
+---@field port integer 必需监听端口，范围 1..65535。
+---@field transport GatewayTransport 缺省 tcp；实例运行期间不切换。
+---@field handler_service string 已注册的本地 Skynet Service 名，用于投递业务请求。
+---@field descriptor_path string 宿主构建生成的 Protobuf descriptor 文件路径。
+---@field registry_module string 已生成的协议 registry 模块名。
+---@field protocol_version integer Envelope 使用的协议版本。
+---@field read_timeout_ms integer TCP 定长读取或 WebSocket Upgrade 的读取上限，单位毫秒。
+---@field idle_timeout_ms integer 客户端完整业务消息空闲上限，单位毫秒。
+---@field handshake_timeout_ms integer 从连接登记起算的握手总期限，单位毫秒。
+---@field max_clients integer 宿主显式提供的实例接纳配额，正整数；包含尚未完成握手的连接。
+---@field worker_count integer Worker 数。
+
 ---@class GatewayStartResult
 ---@field address string 实际监听地址。
 ---@field port integer 实际监听端口。
@@ -46,7 +75,7 @@
 
 ---@class GatewayOutboundMessage
 ---@field gateway_epoch string Gateway 启动时生成的身份，拒绝前一实例迟到的响应。
----@field connection_id integer 当前实例的连接编号；0 表示广播给所有已就绪连接。
+---@field connection_id integer 正数由所属 Worker 定位一条连接。0 发给 Listener 时广播给实例内已就绪连接。
 ---@field command_id integer registry 中声明 response_type 的正整数命令 ID。
 ---@field data table 已构造的业务 response 或主动 Push message；Gateway 只负责编码。
 

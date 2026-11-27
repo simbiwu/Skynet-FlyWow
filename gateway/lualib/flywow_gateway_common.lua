@@ -20,15 +20,13 @@ function M.log_event(event)
                  " message=", tostring(event.message or "-"))
 end
 
---- 从连接表中移除连接并发出一次 close 事件；重复调用不会重复递减计数。
---- connection 是本 Gateway 状态表中的 context，reason 是不含敏感数据的诊断原因。
---- 设置 closed 后同步摘除堆项和索引，归还配额并通知业务断开。本函数不 yield。
---- 返回首次 detach 为 true，nil 或重复关闭为 false。
---- 供主动关闭流程与 Skynet WebSocket 结束回调复用；由 Skynet 收尾的回调在此归还配额。
----@param module_state table 持有连接索引、超时堆、握手模块和通知目标的 Worker 状态。
+--- 从 Worker 连接表中移除连接并发出一次 close 事件；重复调用不会重复发送配额归还通知。
+--- 设置 closed 后同步摘除堆项和索引，再异步通知 Listener 归还配额及业务 handler 处理断开。本函数不 yield。
+--- 供主动关闭流程与 Skynet WebSocket 结束回调复用；Listener 收到通知后递减接纳计数。
+---@param module_state table Worker 的运行状态，持有连接索引、超时堆和断开通知目标。
 ---@param connection GatewayConnection|nil Gateway 连接上下文。
 ---@param reason string|nil 不含敏感数据的关闭原因。
----@return boolean 是否首次摘除连接。
+---@return boolean 首次摘除为 true。连接不存在或已经关闭时为 false。
 function M.detach_connection(module_state, connection, reason)
     if connection == nil or connection.closed then
         return false
@@ -40,7 +38,6 @@ function M.detach_connection(module_state, connection, reason)
     module_state.handshake_module.close(connection.handshake)
     module_state.connections[connection.connection_id] = nil
     module_state.connections_by_fd[connection.fd] = nil
-    module_state.connection_count = module_state.connection_count - 1
 
     skynet.send(module_state.listener_handle, "lua", "connection_released")
 
@@ -63,8 +60,8 @@ function M.detach_connection(module_state, connection, reason)
     return true
 end
 
---- Gateway 主动结束连接的入口。首次摘除时归还配额，再按传输方式关闭 Socket，关闭可能 yield。
----@param module_state table Worker 持有的状态，用于摘除连接和检查 fd 的当前归属。
+--- Gateway 主动结束连接的入口。首次摘除时通知 Listener 归还配额，再按传输方式关闭 Socket，关闭可能 yield。
+---@param module_state table Worker 持有的状态，用于摘除连接并通知 Listener 和业务 handler。
 ---@param connection GatewayConnection|nil Worker 登记的连接，已摘除时直接返回。
 ---@param reason? string 可选的关闭日志说明。
 ---@return nil 完成关闭或连接已摘除。
@@ -73,12 +70,7 @@ function M.close_connection(module_state, connection, reason)
         return
     end
 
-    -- close 可能 yield；若 fd 已被新连接复用，旧上下文不能再关闭这个 fd。
-    local current_connection = module_state.connections_by_fd[connection.fd] -- 当前占用 fd 的连接，用于阻止旧上下文关闭复用后的 fd。
-    if current_connection and current_connection ~= connection then
-        return
-    end
-
+    ---@cast connection -nil
     -- 按连接接管状态选择 WebSocket close、已登记 Socket close 或未登记 fd 的 close_fd。
     if connection.transport == "websocket" and not websocket.is_close(connection.fd) then
         websocket.close(connection.fd, WEBSOCKET_GOING_AWAY, "closed")

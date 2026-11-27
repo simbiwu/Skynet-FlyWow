@@ -3,7 +3,7 @@
 ## 文档入口
 
 - 第一次接入：接入指南.md
-- 运行主流程示例：[Gateway Sample](../../gateway/sample/README.md)
+- 源码实战教程：[从零掌握 FlyWow Gateway](../../gateway/sample/从零掌握gateway.md)
 - 配置复制起点：flywow_gateway_config.example.lua
 - 握手合同：握手合同.md
 
@@ -15,9 +15,9 @@ Gateway 不保存业务请求，不创建 pending，不生成 route_token，不�
 
 ## 模块入口
 
-Gateway内部Lua模块位于`gateway/lualib/`，以模块名 `handshake` 和 `codec` 加载。
-Service为`flywow_gateway`；协议registry由宿主唯一Proto源生成。
-Navigation独立使用`flywow_navigation`；不因命名接近而建立模块依赖。
+宿主启动 `flywow_gateway` Listener。Listener 持有监听 Socket 和实例接纳配额，创建 `flywow_gateway_worker` 并分配连接。每个 Worker 独占自己的连接索引、协议编解码与超时堆。
+
+`gateway/service/` 提供 Service 启动入口。`gateway/lualib/` 提供 `flywow_gateway_config`、`flywow_gateway_handshake`、`flywow_gateway_codec` 等普通 Lua 模块。协议 Registry 由宿主的 Proto 源生成。
 
 ## Service 合同
 
@@ -50,16 +50,15 @@ handler Service 接收 send_data：
         data = {...},
     }
 
-Gateway 解码客户端请求后发送仅含 `gateway_epoch`、`connection_id`、`command_id`、`data` 四个字段的 `send_data`。宿主处理完成后，也通过同一个 send_data 把数据发回 Gateway。Gateway 不区分请求响应和服务端主动下发。
+入站 `send_data` 由持有连接的 Worker 发出。Handler 在 Skynet 分派参数中取得来源 Worker 的 handle，在消息中取得 `gateway_epoch` 和 `connection_id`。跨业务 Service 异步处理或后续主动推送时，宿主负责保留能定位该 Worker 的路由信息。
 
-连接控制使用 close：
+| 操作 | 消息 | 目标 | 连接身份 |
+| --- | --- | --- | --- |
+| 定向回复或推送 | `send_data` | 持有连接的 Worker | 原 `gateway_epoch` 和正 `connection_id` |
+| 实例内广播 | `send_data` | Listener | 当前 `gateway_epoch` 和 `connection_id = 0` |
+| 主动关闭 | `close` | 持有连接的 Worker | 原 `gateway_epoch` 和正 `connection_id` |
 
-    {
-        gateway_epoch = "...",
-        connection_id = 123,
-    }
-
-connection_id 大于 0 时发送给指定连接，等于 0 时广播给当前 Gateway 中所有已经握手成功且仍然有效的连接。
+`send_data` 的 `command_id` 与 `data` 决定出站消息类型与内容。`close` 只带实例身份和连接编号。Worker 摘除连接后异步发送 `gateway_disconnect`，同样只携带这两个字段。Handler 应允许从未完成握手或从未发过请求的连接断开。
 
 ## 协议合同
 
@@ -92,7 +91,7 @@ Gateway 不按请求条数维护每秒接纳窗口，也不根据全实例请求
 
 ## 接纳与配置
 
-宿主必须显式提供正整数 max_clients，作为当前 Gateway 实例的连接配额；已接纳但尚未完成握手的连接同样占用它。达到配额时拒绝新连接，不影响已有连接；关闭后归还配额。握手模块只管理逐连接状态、Native 生命周期和绝对期限。
+宿主必须显式提供正整数 `max_clients`。Listener 从分派给 Worker 之前开始占用配额，握手中的连接也占用配额。达到上限时拒绝新连接。Worker 摘除连接后通知 Listener 归还配额。`worker_count` 缺省取当前 Skynet Node 的 `thread`，显式配置范围为 1 到 `thread`。
 
 监听使用 socket.listen(host, port)，backlog 由固定 Skynet 默认处理（当前为 32）。TCP/WS 共用 65535 字节业务 Envelope 上限，不提供帧长配置。三项超时继续以毫秒配置，均校验为正整数，不施加额外的时钟周期上限。
 
@@ -110,7 +109,7 @@ connection_id=0 的广播只作用于当前 Gateway 实例。多 Gateway 节点�
 
 ## 启动失败与重试
 
-`start()` 仅接受 `created` 状态。配置、Registry、Codec 或 Native/握手初始化在发布 `starting` 前返回失败时，实例仍处于 `created`，修正输入或依赖后可重新尝试；已完成的模块初始化不主动回滚。监听绑定或 listener 启动失败后转为 `stopped`，此时需要创建新的 Gateway Service。正常启动和停止后也不能再次启动同一实例。
+`start` 仅接受 `created` 状态。宿主配置校验失败时仍处于 `created`，可以修正配置后重试。配置通过后进入 `starting`，依次创建并初始化 Worker，随后绑定并启动监听。Worker 创建、初始化或监听失败时，Listener 尝试回收本轮已创建的资源，进入 `stopped`。再次启动需要创建新的 Listener 实例。
 
 ## 关闭连接
 
@@ -118,7 +117,7 @@ connection_id=0 的广播只作用于当前 Gateway 实例。多 Gateway 节点�
 
 宿主调用 Gateway 的 stop RPC 时，首个调用负责关闭监听与全部活动连接；Socket 关闭可能 yield，期间到达的重复 stop 立即成功返回 closed_connections=0，不等待或共享首次结果；此返回不表示首次停止已完成。停止完成后的重复调用返回成功且 `closed_connections=0`。
 
-`closed_connections` 统计 监听关闭之后，各 Worker 在本次 stop 中首次摘除并提交关闭的连接总数。此前已经由 TCP 会话、超时或回调摘除的连接不计入；底层关闭失败仍计入，并通过 `GATEWAY_STOP_CLOSE_FAILED` 的 details 返回计数，因此它不代表 transport 关闭成功数量。
+`closed_connections` 统计监听关闭之后，各 Worker 在本次 stop 中首次摘除并提交关闭的连接总数。此前已经由 TCP 会话、超时或回调摘除的连接不计入；底层关闭失败仍计入，并通过 `GATEWAY_STOP_CLOSE_FAILED` 的 details 返回计数，因此它不代表 transport 关闭成功数量。
 
 ## 生成与验证
 
@@ -126,21 +125,4 @@ connection_id=0 的广播只作用于当前 Gateway 实例。多 Gateway 节点�
 
 当前课程协议版本为4：Gateway不读取、生成或回传request_id。定向Push通过正connection_id投递，0广播；两者都必须匹配当前gateway_epoch与ready连接。业务需要的序号/幂等/关联保留在data中，由宿主负责。
 
-## 本轮最小整改验证记录（2026-11-03）
-
-- 停止竞态：TCP read 和超时 sleep 恢复后检查运行阶段；WS message 在入口检查。回归覆盖 listener close 挂起期间的数据与回调。
-- 关闭所有权：主动关闭由首次成功 detach 的调用者执行；TCP 正常和异常退出归 accept_client 外层协程统一清理。移除 close_requested，保留跨 yield 和 fd 身份检查。
-- 传输写帧：握手和业务复用私有 write_frame；错误映射、握手确认和关闭决定仍在原调用方。
-- Handshake：长期状态集中到私有 module_state；release_context 释放名额和 Native 对象，直接提交 ready/closed；HELLO 保存前校验 userdata，失败仍主动释放资源。
-- Codec：使用文件 I/O 原生返回值并保证关闭；直接遍历 descriptor 引用类型；保留 pb.load/decode/encode 异常边界。
-- 命名：仅整理内部连接字段、局部对象及 SDK/Native 标识符；Unity 内部数字阶段改为具名枚举。
-- H5：等待业务回调 Promise 后再处理下一条；回调拒绝沿已有 fail 路径关闭。新增顺序和拒绝回归。
-- CI：将既有 Native 互通测试纳入 Gateway 测试模块，补充其 cryptography 依赖与 SKYNET_JEMALLOC 环境。
-
-验证结果：Gateway Python 测试 15 项通过（包含新增 Lua/H5 场景及真实 Native 互通）；Gateway Native 重新构建成功；质量检查器单测 52 项通过；Skill 结构检查和 git diff --check 通过。仓库总门禁失败的 3 条均位于本轮未修改的既有脏文件 gateway/sample/master_course/service/world_service.lua：缺末尾换行及两处阶段说明缺失。
-
-本地 WebSocket、TCP Protobuf、TCP Binary 三个 Sample 均实际运行并成功，输出对应 FLYWOW_GATEWAY_SAMPLE_OK 标记。
-
-待确认：第 9 项 Registry 重复查询暂不实施；has_command/has_response 与未知命令、缺少请求/响应类型的错误区分继续保留。Sample 宿主超时配置使用毫秒字段，并完成三种传输 Sample 验证。本机缺少 Unity/C# 编译工具，Unity SDK 的内部重命名和枚举仅完成静态核对，未完成 Unity 编译验证。
-
-公开 Service/SDK API、协议字段与握手字节合同保持原有约定；本轮指定的停止竞态修复及 H5 异步回调等待按整改清单落实。后续最小化收尾已恢复显式逐字段配置校验，并删除并发 stop 的等待及结果共享；stopping 重复调用立即返回零，不代表首次清理完成。未修改第三方源码，未提交或推送。
+当前多 Worker 版本的本地接入与故障观察步骤见[源码实战教程](../../gateway/sample/从零掌握gateway.md)。

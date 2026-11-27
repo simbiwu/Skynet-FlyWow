@@ -17,16 +17,6 @@ local module_state =
     gateway_config = nil, -- 与 Worker 共享的规范化配置，提供握手时长。
 }
 
----@class HandshakeContext
---- Gateway connection record 为单条连接保存的握手状态表。
----@field phase "hello"|"proof"|"confirm"|"ready"|"closed" 当前握手阶段。
----@field started_ms integer 连接接纳时的单调毫秒读数，握手消息不会刷新。
----@field crypto_context userdata|nil M.receive 在 HELLO 成功后保存的 Native userdata；它持有 proof key 和 transcript 摘要，M.close 负责关闭并清空。
-
----@class HandshakeOutput
----@field response_bytes string 当前阶段需写回客户端的完整握手消息。
----@field needs_confirmation boolean true 表示 SERVER_READY 写成功后还须提交 ready。
-
 --- 释放连接持有的 Native 密码对象；重复调用不重复释放。
 ---@param context HandshakeContext|nil 当前连接的独占记录；终态不再持有 Native，活动记录的 Native 对象由此关闭。
 ---@param final_phase "ready"|"closed" 释放资源后提交的 ready 或 closed 终态。
@@ -45,7 +35,7 @@ local function release_context(context, final_phase)
 end
 
 --- Worker 启动时登记共享配置、Native 密码接口和单调时钟。
----@param gateway_config GatewayStartConfig Worker 的规范化配置，握手期间读取 handshake_timeout_ms。
+---@param gateway_config GatewayConfig Worker 的规范化配置，握手期间读取 handshake_timeout_ms。
 ---@param crypto_module table Native 模块，收到合法 HELLO 时调用 create_context。
 ---@param read_clock_ms fun(): integer Worker 注入的毫秒时钟，用于记录接入起点和判断到期。
 ---@return FlyWowResult<nil> 初始化成功返回空结果，Native 接口缺失返回 HANDSHAKE_CONFIG_INVALID。
@@ -91,7 +81,7 @@ function M.expired(context)
     return elapsed_ms >= module_state.gateway_config.handshake_timeout_ms
 end
 
---- 返回当前握手阶段的精确帧体长度；TCP 在读取 body 前使用。
+--- 返回当前握手阶段允许的入站帧体长度，供 TCP 在读取正文前校验。
 ---@param context HandshakeContext|nil 连接保存的记录；只按 phase 给 TCP 提供当前允许读取的帧体长度。
 ---@return integer hello 为 67、proof 为 33；其它或无效阶段返回 0。
 function M.expected_size(context)
@@ -182,6 +172,7 @@ function M.receive(context, bytes)
     if context.phase == "proof" then
         local ready_bytes, native_error = context.crypto_context:verify(bytes) -- 完整 SERVER_READY；失败时第二项为 Native 的 code/message。
         if not ready_bytes then
+            ---@cast native_error table
             M.close(context)
             return flywow_result.failure(
                 "HANDSHAKE_PROOF",
