@@ -1,0 +1,25 @@
+syntax = "proto3";
+package gateway.lab;
+
+enum CommandId {
+  COMMAND_UNSPECIFIED = 0;
+  ENTER_WORLD = 1;
+  WORLD_NOTICE = 2;
+  LEAVE_WORLD = 3;
+}
+
+message EnterWorldRequest {
+  uint32 player_id = 1; // 本地实验身份，客户端传入 1 或 2。
+}
+
+message EnterWorldResponse {
+  uint32 player_id = 1; // 回显已登记的玩家。
+}
+
+message WorldNoticeResponse {
+  uint32 scene_id = 1; // 本次实验的场景编号。
+}
+
+message LeaveWorldRequest {
+  uint32 player_id = 1; // 必须与本连接登记的玩家一致。
+}

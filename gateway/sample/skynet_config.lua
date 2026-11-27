@@ -1,19 +1,27 @@
--- 从 Server 根目录启动，路径与宿主实际配置一致。
+-- Skynet 配置加载器展开 $LAB_SERVER、$LAB_FLYWOW 和 $LAB_GENERATED。
+local server_root = "$LAB_SERVER"
+local flywow_root = "$LAB_FLYWOW"
+local generated_root = "$LAB_GENERATED"
+local skynet_root = server_root .. "/third_party/skynet"
+
 thread = 4
 harbor = 0
 bootstrap = "snlua bootstrap"
-start = "flywow_gateway_sample"
-lualoader = "./third_party/skynet/lualib/loader.lua"
-luaservice = "./third_party/skynet-flywow/gateway/service/?.lua;"
-    .. "./third_party/skynet-flywow/gateway/sample/?.lua;"
-    .. "./third_party/skynet/service/?.lua"
-lua_path = "./third_party/skynet/lualib/?.lua;"
-    .. "./third_party/skynet/lualib/?/init.lua;"
-    .. "./config/?.lua;"
-    .. "./lualib/?.lua;"
-    .. "./third_party/skynet-flywow/common/lualib/?.lua;"
-    .. "./third_party/skynet-flywow/gateway/lualib/?.lua"
-lua_cpath = "./third_party/skynet/luaclib/?.so;"
-    .. "./third_party/lua-protobuf-runtime/?.so;"
-    .. "./third_party/skynet-flywow/build/native/?.so"
-cpath = "./third_party/skynet/cservice/?.so"
+start = "gateway_lab"
+lualoader = skynet_root .. "/lualib/loader.lua"
+
+luaservice = "./service/?.lua;"
+    .. flywow_root .. "/gateway/service/?.lua;"
+    .. skynet_root .. "/service/?.lua"
+lua_path = generated_root .. "/?.lua;"
+    .. skynet_root .. "/lualib/?.lua;"
+    .. skynet_root .. "/lualib/?/init.lua;"
+    .. flywow_root .. "/common/lualib/?.lua;"
+    .. flywow_root .. "/gateway/lualib/?.lua"
+lua_cpath = flywow_root .. "/build/native/?.so;"
+    .. server_root .. "/third_party/lua-protobuf-runtime/?.so;"
+    .. skynet_root .. "/luaclib/?.so"
+cpath = skynet_root .. "/cservice/?.so"
+-- OS 环境变量经配置加载器进入 Skynet 环境，Service 才能用 skynet.getenv 读取。
+GATEWAY_SAMPLE_TRANSPORT = "$GATEWAY_SAMPLE_TRANSPORT"
+GATEWAY_SAMPLE_DESCRIPTOR = "$GATEWAY_SAMPLE_DESCRIPTOR"
