@@ -11,7 +11,7 @@
 | Lua Binding | [模块入口](lua-binding/README.md) | [C++ Native 接入](../lua-binding/使用说明.md) | [读写 Lua Table](../lua-binding/sample/README.md) |
 | HotUpgrade | [热更接入](hotupgrade/README.md) | [本地控制消息与 Patch 目录](hotupgrade/README.md#管理命令) | [PlayerService V1 到 V2](../hotupgrade/sample/README.md) |
 
-其他模块按真实实现、调用者和验证进入框架；候选方向见[路线](路线图.md)，不把规划当作已交付模块。每个已交付模块必须满足[详细文档门槛](模块标准.md#7-每个已交付模块的详细文档门槛)。
+其他模块按真实实现、调用者和验证进入框架；候选方向见[路线](路线图.md)，不把规划当作已交付模块。每个已交付模块必须满足[详细文档门槛](模块标准.md#7-文档要求)。
 
 ## 工程规则
 
@@ -23,3 +23,12 @@
 - [工程决策](工程决策.md)
 
 首次接入直接阅读对应模块的接入指南；专项合同用于查阅精确协议与接口。
+
+## 工程任务入口
+
+- [全局边界与 Skill 路由](../AGENTS.md)：任务授权、框架边界和按需读取。
+- [工程工作流](../.agents/skills/flywow-engineering-workflow/SKILL.md)：设计、实施、审计、调试及规范维护。
+- [编码规范](../.agents/skills/skynet-flywow-coding-standard/SKILL.md)：代码合同、中文注释与语言专项规范。
+- [源码教学](../.agents/skills/source-based-practical-teaching/SKILL.md)：完整课程、续写、局部讲解与教程修订。
+
+历史规范升级说明和审计报告仅记录当时的基线与结果；当前规则以以上入口和相关模块合同为准。
