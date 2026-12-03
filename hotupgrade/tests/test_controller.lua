@@ -195,6 +195,7 @@ scenarios['lifecycle'] = function()
 
     --- 尝试多个未知管理命令，并确认它们不创建批次或控制协程。
     ---@param instance table 本场景初始化的 Controller；本函数尝试多个不支持的管理命令并检查状态未改变。
+---@return nil 无返回值；场景断言或文件操作失败会终止测试。
 local function blocked(instance)
         for _, command in ipairs({"unknown_command", "validate", "apply"}) do
             -- 未知命令处理前已排队的目标控制协程数，确认它没有启动控制步骤。
@@ -386,6 +387,7 @@ scenarios['matching'] = function()
     assert(unsupported.message:find("combined/service/skynet_hotupgrade_worker.patch", 1, true))
 
     --- 发布普通模块并手动推进替身协程，返回该批终态记录。
+    ---@return FlyWowResult<table> result 完成模块发布后再次查询的批次状态。
     local function publish_and_complete_module_batch()
         local answer = publish(c, {path = "module"}) -- begin 请求的受理结果；测试继续推进对应后台批次。
         assert(answer.ok)

@@ -37,9 +37,12 @@ local startup_registration -- 独立启动登记协程的结果；业务观察�
 local extra_logic  -- 登记后才声明的模块，用于验证 register_module 真实链路。
 local new_module_conflict_result -- 后台协程的同名模块首次加载结果；测试查询后即可结束夹具。
 
+---@param item table 测试装备记录，读取 base_attack。
+---@return integer attack 当前装备的基础攻击力。
 function business.load(item)
     return item.base_attack
 end
+---@return string marker 固定 saved，用于检查函数身份与调用结果。
 function business.save()
     return "saved"
 end

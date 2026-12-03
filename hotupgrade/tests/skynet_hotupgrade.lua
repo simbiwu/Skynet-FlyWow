@@ -13,9 +13,10 @@ local module_state =
 
 --- 初始化本进程唯一 Controller；后续场景复用同一 handle 和已发布配置。
 ---@param service_path? string 测试启动时传入的替代 Service 目录；省略时使用 HotUpgrade 默认 Service 目录。
+---@return integer? handle 当前测试 Controller 的 Service handle；初始化 RPC 可能 yield，失败断言终止测试。
 local function create_controller(service_path)
     -- hotupgrade_handle 已由测试 start 创建；controller_initialized 表示 init RPC 已成功，不能重复改路径。
-    -- 本进程共享的 Controller handle；只在首次调用时初始化配置。
+    -- 本进程共享的 Controller handle；start 创建后才调用此函数，初始化 RPC 成功后保存可用状态。
     local hotupgrade_handle = module_state.hotupgrade_handle -- 真实 Skynet 中创建的 HotUpgrade Controller Service handle。
     if module_state.controller_initialized then
         assert(service_path == nil, "共享 Controller 不能重复更改配置")
@@ -35,6 +36,7 @@ end
 
 --- 创建测试 worker 并完成业务初始化；登记失败时由原创建者取消未完成实例。
 ---@param worker_config? table 测试场景传给 Worker init 的故障开关；省略时不注入故障。
+---@return integer handle 已创建并登记的 Worker；创建和初始化可能 yield，失败抛错。
 local function create_worker_service(worker_config)
     -- 新创建的 Worker Service handle，后续 init 会向 Controller 登记它。
     local worker_handle = module_state.hotupgrade_api.newservice("skynet_hotupgrade_worker")
@@ -50,6 +52,7 @@ end
 
 --- 读取测试 Worker 的业务状态，供集成场景检查热更前后的值。
 ---@param worker_handle integer create_worker_service 返回的 Worker handle；本函数向该 Service 发送 read RPC。
+---@return table state read RPC 返回的只读观察快照；等待 RPC 时 yield。
 local function read_worker_state(worker_handle)
     return skynet.call(worker_handle, "lua", "read", {})
 end
@@ -57,6 +60,7 @@ end
 --- 发起本批发布并返回 Controller 分配的 batch_id，供集成测试等待终态。
 ---@param hotupgrade_handle integer create_controller 返回的 Controller Service handle；本函数向它发送 begin。
 ---@param selected_patch_path string 相对 Patch 根目录的发布目录；本函数把它作为 begin 的 path。
+---@return string batch_id 已受理批次 ID；RPC 失败由测试断言终止。
 local function begin_update_batch(hotupgrade_handle, selected_patch_path)
     -- Controller 是否接受了本次发布；成功值提供本批 batch_id。
     local begin_result = skynet.call(hotupgrade_handle, "hotupgrade", "begin", {path = selected_patch_path})
@@ -68,6 +72,7 @@ end
 ---@param hotupgrade_handle integer create_controller 返回的 Controller Service handle；本函数通过它查询批次状态。
 ---@param batch_id string begin 接受发布请求后返回的批次 ID；本函数只等待并查询这批发布。
 ---@param expected_phase string|table 本场景期望的终态名，或可接受的终态名数组；查询到其他终态时本函数让断言失败。
+---@return table record 达到预期终态的批次记录；轮询会 yield，超时或终态不符抛错。
 local function wait_for_batch_phase(hotupgrade_handle, batch_id, expected_phase)
     -- status.value.record 对应指定 batch_id；其中 error 是该批诊断，不代表 Controller 被锁定。
     for _ = 1, 1000 do
@@ -105,6 +110,7 @@ end
 
 --- 查询 Controller 当前的生命周期视图；调用会经过真实 Skynet RPC。
 ---@param hotupgrade_handle integer create_controller 返回的 Controller Service handle；本函数读取当前生命周期视图。
+---@return table lifecycle Controller 当前生命周期视图；测试核对成功结果后提取。
 local function lifecycle_status(hotupgrade_handle)
     -- 当前 Controller 的生命周期查询结果。
     local controller_status = skynet.call(hotupgrade_handle, "hotupgrade", "status", {})
@@ -114,6 +120,7 @@ end
 
 --- 对管理入口发送不支持的操作并确认它们没有启动发布流程。
 ---@param hotupgrade_handle integer create_controller 返回的 Controller Service handle；本函数发送管理端请求确认不支持的命令被拒绝。
+---@return nil 无返回值；场景断言或文件操作失败会终止测试。
 local function lifecycle_blocked(hotupgrade_handle)
     for _, command in ipairs({"unknown_command", "validate", "apply"}) do
         -- 未知管理命令的返回结果；本测试确认它不会创建活动批次。
@@ -126,6 +133,7 @@ local function lifecycle_blocked(hotupgrade_handle)
 end
 
 --- 验证创建、业务登记和退出通知共同维护待登记屏障，取消权限属于原创建者。
+---@return nil 无返回值；场景断言或文件操作失败会终止测试。
 local function creation_lifecycle_tests()
     -- lifecycle.pending_service_count 统计创建尚未完成的实例；收到 newservice handle 后仍可能为 1。
     local hotupgrade_handle = create_controller() -- 真实 Skynet 中创建的 HotUpgrade Controller Service handle。
@@ -213,6 +221,7 @@ local function creation_lifecycle_tests()
 end
 
 --- 验证模块首次加载许可的等待、消费及排空期间新增依赖。
+---@return nil 无返回值；场景断言或文件操作失败会终止测试。
 local function module_lifecycle_tests()
     -- pending_module_count 观察 Controller 的在途许可；loaded 标记则观察目标 RPC 是否已返回，不能互相替代。
     -- 共享 Controller handle；此函数内两段测试复用它并验证加载许可。
@@ -279,6 +288,7 @@ local function module_lifecycle_tests()
 end
 
 --- 验证真实 Skynet 环境中的唯一 Service 创建、复用、等待和退出清理。
+---@return nil 无返回值；场景断言或文件操作失败会终止测试。
 local function unique_lifecycle_tests()
     -- 本进程共享的 Controller handle，用于测试唯一 Service 生命周期。
     local hotupgrade_handle = create_controller() -- 真实 Skynet 中创建的 HotUpgrade Controller Service handle。
@@ -343,6 +353,7 @@ local function unique_lifecycle_tests()
 end
 
 -- 原生 loader 对受管理和普通入口都执行相同 preload，并收到真实业务名及参数。
+---@return nil 无返回值；场景断言或文件操作失败会终止测试。
 local function preload_contract_tests()
     local hotupgrade_handle = create_controller() -- 真实 Skynet 中创建的 HotUpgrade Controller Service handle。
     skynet.setenv("preload", "./third_party/skynet-flywow/hotupgrade/tests/skynet_hotupgrade_preload.lua")
@@ -366,11 +377,13 @@ end
 
 --- 用可控的业务 release 时序验证 Prepare 等待创建、队列和模块加载的行为。
 ---@param group string 命令行选择的 drain 场景名；本函数按它创建相应依赖并执行断言。
+---@return nil 无返回值；场景断言或文件操作失败会终止测试。
 local function drain_lifecycle_tests(group)
     local controller = create_controller() -- 本场景真实启动的 HotUpgrade Controller handle。
     local hotupgrade = module_state.hotupgrade_api -- worker 通过注册 API 使用的 HotUpgrade 模块。
     --- 查询 drain Worker 的检查视图，读取指定暂停点和创建状态。
     ---@param service_handle integer parent 或 child Service 的 handle；本函数向它发送 inspect RPC。
+    ---@return table state 指定排空 Worker 的观察记录；真实 RPC 会 yield。
     local function inspect(service_handle)
         return skynet.call(service_handle, "lua", "inspect", {})
     end
@@ -378,6 +391,7 @@ local function drain_lifecycle_tests(group)
     ---@param service_handle integer parent 或 child Service 的 handle；本函数通过 inspect 查询它。
     ---@param field string inspect 返回表中的字段名；本函数反复读取该字段。
     ---@param value any 本场景等待的字段值；相等时结束等待。
+    ---@return nil 无返回值；场景断言或文件操作失败会终止测试。
     local function wait_field(service_handle, field, value)
         for _ = 1, 1000 do
             if inspect(service_handle)[field] == value then return end
@@ -434,6 +448,7 @@ local function drain_lifecycle_tests(group)
     local visited = {} -- 递归遍历 Service 子树时已检查的 handle 集合，防止重复访问。
     --- 递归检查该 Service 创建的受管理子 Service，核对状态与本批目标数量。
     ---@param service_handle integer 当前创建树的根 Service handle；本函数递归读取其子 Service 并核对批次目标数。
+---@return nil 无返回值；场景断言或文件操作失败会终止测试。
 local function check_tree(service_handle)
         assert(not visited[service_handle])
         visited[service_handle] = true

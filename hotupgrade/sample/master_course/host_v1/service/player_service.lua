@@ -68,7 +68,6 @@ local function initialize_player()
             -- 课堂故障需要显式控制恢复失败，所以这里使用成对自定义快照。
             --- 快照当前私有状态字段；Controller 不接收状态本体，快照只留在本 Service 供 Abort 使用。
             ---@param source table 当前 Service 私有状态根表
-            ---@return table 独立快照，仅含本课程需要验证的玩家字段
             ---@return FlyWowResult<any> 成功载荷是与业务状态隔离的普通快照。
             snapshot = function(source)
                 return require("flywow_result").success(

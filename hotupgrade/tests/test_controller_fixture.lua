@@ -129,6 +129,7 @@ package.loaded.flywow_hotupgrade_native =
 local controller = require "flywow_hotupgrade_controller"
 --- 初始化共享测试 Controller；可指定夹具里的 Service 入口目录。
 ---@param service_path? string 测试用 Service 目录；省略时使用标准 service 目录。
+---@return table controller 已完成初始化的测试 Controller；失败由断言终止。
 local function initialize_controller(service_path)
     -- Controller 初始化结果；失败时测试不能继续创建批次。
     local initialized = controller.initialize(
@@ -143,6 +144,7 @@ end
 --- 让测试 Controller 接受指定发布目录，并返回这批发布的 ID。
 ---@param instance table initialize_controller 返回的测试 Controller；本函数调用它的 begin 命令。
 ---@param path string 测试替身登记的发布目录名；本函数将它放进 begin 请求。
+---@return string batch_id Controller 受理发布后分配的批次 ID。
 local function begin_deployment(instance, path)
     -- 测试发布的受理结果；返回其中的 batch_id 用于后续断言。
     local begun = instance:handle_command("begin", {path = path}, 1)
@@ -153,6 +155,7 @@ end
 --- 把测试发布请求交给 Controller 的 begin 命令并返回受理结果。
 ---@param instance table initialize_controller 返回的测试 Controller；本函数通过它启动发布。
 ---@param request table 测试发布请求；本函数读取 request.path 作为发布目录。
+---@return FlyWowResult<table> result Controller begin 命令的原始受理结果。
 local function publish(instance, request)
     return instance:handle_command("begin", {path = request.path}, 1)
 end

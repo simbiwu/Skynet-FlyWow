@@ -6,10 +6,12 @@ local scenarios = {} -- 按名称保存各组初始状态、Service Patch 和断
 ---@param service_patch_source string 本场景要执行的 Service .patch 源码。
 ---@param check fun(state:table) Update 后的断言函数；本场景记录并在适当阶段调用。
 ---@param state? table 本场景的初始 Service 状态；省略时使用带 a、b 两个字段的默认表。
+---@return table scenario 测试状态、候选源码与验收回调组成的独立场景。
 local function scenario(service_patch_source, check, state)
     return {state = state or {a = {keep_a = 1}, b = {keep_b = 2}}, service_patch_source = service_patch_source, check = check}
 end
 --- 返回普通状态更新场景：候选代码分别修改 a 和 b。
+---@return table scenario 正常 Service Patch 测试场景。
 local function normal()
     return scenario([[return function(state)
         return {update_state = function()
@@ -131,6 +133,7 @@ scenarios.snapshot_size = function()
     return s
 end
 --- 在正常更新场景上加入共享引用与根循环，改用恢复后检查以验证默认快照保持数据图关系。
+---@return table scenario 恢复路径使用的独立状态与检查回调。
 local function restored()
     -- check_updated 保留更新成功时的断言；check 随后改成恢复断言，驱动层按当前阶段选择调用。
     local s = normal() -- 当前构造的状态测试场景记录。
@@ -218,6 +221,7 @@ if scenario.custom then
 end
 --- 确认无效的 service_update 配置会被拒绝，且不会安装控制消息接收器。
 ---@param config table 本次要验证的错误状态更新配置；本函数将它传给 register_service。
+---@return nil 无返回值；场景断言或文件操作失败会终止测试。
 local function invalid_registration(config)
     local result = hotupgrade.register_service({ -- register_service 对当前完整 Service 配置的返回结果。
         service_update = config,
@@ -246,6 +250,7 @@ local request = { -- Prepare/Update/Abort 共用的完整控制请求。
 }
 --- 向当前测试 Service 注入一条 HotUpgrade 控制命令并返回协议结果。
 ---@param name string prepare、update、abort 或 finish；本函数将它与共享 request 一起交给接收器。
+---@return table answer 测试 dispatch 捕获的命令回复；未回复由断言终止。
 local function command(name)
     answer = nil
     receiver(1, 99, name, request)

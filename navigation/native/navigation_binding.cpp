@@ -1,5 +1,5 @@
 // 职责：用 LuaBinding/LuaTable 在 Lua 合同与 Native 导航类型之间转换。
-// 边界：Server Runtime；不 yield，不包含 Skynet 业务，不自行操作 Lua 栈。
+// 边界：Server Runtime；不 yield，不包含 Skynet 业务，领域回调不自行操作 Lua 栈；统一注册适配器负责最终 Result 组装。
 // 生命周期：Context/Path 由 Lua userdata 独占；Context 固定共享只读地图；Profile 由单次操作借用。
 // 不保存全局 mutable scratch；每个 Battle 的 occupancy 和 Path cursor 独立。
 #include "navigation_binding.h"
@@ -707,7 +707,7 @@ LuaTable advanceResultTable(LuaBinding                                 &lua_bind
 }
 
 /// advance_path(request)：消费 fixed-tick 距离预算；blocked 是成功 result 状态。
-/// request 的 path/from_world 本次同步借用；失败返回 nil,error。
+/// request 的 path/from_world 本次同步借用；私有回调失败交给统一 Result 出口。
 int advance_path(lua_State *state)
 {
     LuaBinding            lua_binding(state);
@@ -785,7 +785,7 @@ bool readCellDynamicEntryRule(LuaBinding &lua_binding, int index, CellDynamicEnt
 }
 
 /// set_cell_rule(grid_x,grid_z,rule)：零基格坐标；rule 为 allow/block/default。
-/// 成功返回 true；失败返回 nil,error。只影响当前 Battle，规则变化不移动已有单位。
+/// 成功返回 true；私有回调失败交给统一 Result 出口。只影响当前 Battle，规则变化不移动已有单位。
 int set_cell_rule(lua_State *state)
 {
     LuaBinding            lua_binding(state);
@@ -886,7 +886,7 @@ int count(lua_State *state)
     return lua_binding.returnValues(path->path.count());
 }
 
-/// world_point：Lua 1-based index 对应的毫米 WorldPosition；越界返回 nil,error。
+/// world_point：Lua 1-based index 对应的毫米 WorldPosition；越界交给统一 Result 失败出口。
 int world_point(lua_State *state)
 {
     LuaBinding   lua_binding(state);
@@ -929,14 +929,68 @@ int status(lua_State *state)
     return binding.returnValues(path->path.status());
 }
 
+// Navigation 的唯一 Lua 结果出口：所有模块函数和 userdata 方法均注册本适配器。
+// 领域回调的临时结果不对 Lua 暴露；通用 Binding 的异常出口也在此转换。
+// 此处仅持有栈下标和标量，没有需要跨 Lua longjmp 析构的 C++ 自动对象。
+/// @tparam Function 同步领域回调，返回零/一个成功载荷，或 nil 与诊断 record。
+/// @param state 当前 Lua State；保留原始实参和闭包 upvalue，结果放在栈顶。
+/// @return 固定一个 FlyWowResult；成功 value 可为 nil，失败附加字段移入 details。
+template <int (*Function)(lua_State *)> int navigationResultCallback(lua_State *state)
+{
+    const int  count  = LuaBinding::nativeCallback<Function>(state); // 通用入口已捕获 C++ 异常。
+    const int  first  = lua_gettop(state) - count + 1;         // 领域返回区起点，不依赖实参数量。
+    const bool failed = count == 2 && lua_isnil(state, first); // 私有 Binding 诊断出口。
+    lua_newtable(state);                  // 唯一交给 Lua 调用者的结果；原载荷仍在栈中，可安全引用。
+    const int result = lua_gettop(state); // 后续 push 不改变此正下标。
+    lua_pushboolean(state, !failed);
+    lua_setfield(state, result, "ok");
+    if (!failed)
+    {
+        if (count == 0)
+            lua_pushnil(state);
+        else
+            lua_pushvalue(state, first);
+        lua_setfield(state, result, "value");
+        return 1;
+    }
+
+    // code/message 保持原义；部分推进位置等领域诊断归 details，不丢失已提交状态。
+    const int error = first + 1; // 回调生成的诊断 record，不来自外部实参。
+    lua_getfield(state, error, "code");
+    lua_setfield(state, result, "code");
+    lua_getfield(state, error, "message");
+    lua_setfield(state, result, "message");
+    lua_newtable(state);
+    const int details     = lua_gettop(state); // 收集除公共错误字段以外的领域诊断。
+    bool      has_details = false;             // 没有附加诊断时不制造空 details。
+    lua_pushnil(state);
+    while (lua_next(state, error) != 0)
+    {
+        const char *key = lua_type(state, -2) == LUA_TSTRING ? lua_tostring(state, -2) : nullptr;
+        if (key == nullptr || (std::strcmp(key, "code") != 0 && std::strcmp(key, "message") != 0))
+        {
+            lua_pushvalue(state, -2);
+            lua_pushvalue(state, -2);
+            lua_rawset(state, details);
+            has_details = true;
+        }
+        lua_pop(state, 1); // 留下当前 key 供下一轮遍历。
+    }
+    if (has_details)
+        lua_setfield(state, result, "details");
+    else
+        lua_pop(state, 1);
+    return 1;
+}
+
 // 在当前 State 注册一次类型与方法；由静态注册接口建立受托管析构保护的 metatable。
 void registerPath(lua_State *state)
 {
     static const luaL_Reg methods[] = {
-        {"count", &LuaBinding::nativeCallback<count>},
-        {"status", &LuaBinding::nativeCallback<status>},
-        {"world_point", &LuaBinding::nativeCallback<world_point>},
-        {"length_mm", &LuaBinding::nativeCallback<length_mm>},
+        {"count", &navigationResultCallback<count>},
+        {"status", &navigationResultCallback<status>},
+        {"world_point", &navigationResultCallback<world_point>},
+        {"length_mm", &navigationResultCallback<length_mm>},
         {nullptr, nullptr},
     };
     LuaBinding::registerUserdata<LuaPath>(state, kPathMeta.c_str(), methods);
@@ -959,7 +1013,7 @@ bool readAirBody(const LuaTable &request, flywow_navigation::AirBody &body)
     return request.readTable("body", table) && table.readValue("radius_mm", body.radius_mm) &&
            table.readValue("half_height_mm", body.half_height_mm);
 }
-/// 将 request 的句柄和世界毫米 AABB 登记到会话。非法输入或容量超限返回 nil,error。
+/// 将 request 的句柄和世界毫米 AABB 登记到会话。非法输入或容量超限交给统一 Result 失败出口。
 int set_air_obstacle(lua_State *state)
 {
     LuaBinding                lua_binding(state);
@@ -978,7 +1032,7 @@ int set_air_obstacle(lua_State *state)
 
     return lua_binding.returnValues(true);
 }
-/// 释放 request.handle 的盒体和格桶关联。不存在时成功，非法句柄返回 nil,error。
+/// 释放 request.handle 的盒体和格桶关联。不存在时成功，非法句柄交给统一 Result 失败出口。
 int remove_air_obstacle(lua_State *state)
 {
     LuaBinding            lua_binding(state);
@@ -995,7 +1049,7 @@ int remove_air_obstacle(lua_State *state)
 
     return lua_binding.returnValues(true);
 }
-/// 按 request 指定的起终点和体积扫掠，返回首个接触或 clear。预算耗尽返回 nil,error。
+/// 按 request 指定的起终点和体积扫掠，返回首个接触或 clear。预算耗尽交给统一 Result 失败出口。
 int sweep_air(lua_State *state)
 {
     LuaBinding                   lua_binding(state);
@@ -1031,7 +1085,7 @@ int sweep_air(lua_State *state)
 
     return lua_binding.returnValues(out);
 }
-/// 以 request 指定的固定高度规划。成功交付路径 userdata，失败返回 nil,error。
+/// 以 request 指定的固定高度规划。成功交付路径 userdata，私有回调失败交给统一 Result 出口。
 int find_air_path(lua_State *state)
 {
     LuaBinding                   lua_binding(state);
@@ -1061,7 +1115,7 @@ int find_air_path(lua_State *state)
         return lua_binding.pushError();
     return lua_binding.returnValues(path);
 }
-/// 按已登记体积移动至 request.target。扫掠通过才提交，失败返回 nil,error。
+/// 按已登记体积移动至 request.target。扫掠通过才提交，私有回调失败交给统一 Result 出口。
 int move_air(lua_State *state)
 {
     LuaBinding                   lua_binding(state);
@@ -1131,24 +1185,24 @@ int advance_air_path(lua_State *state)
 void registerContext(lua_State *state)
 {
     static const luaL_Reg methods[] = {
-        {"set_air_obstacle", &LuaBinding::nativeCallback<set_air_obstacle>},
-        {"remove_air_obstacle", &LuaBinding::nativeCallback<remove_air_obstacle>},
-        {"find_air_path", &LuaBinding::nativeCallback<find_air_path>},
-        {"sweep_air", &LuaBinding::nativeCallback<sweep_air>},
-        {"move_air", &LuaBinding::nativeCallback<move_air>},
-        {"advance_air_path", &LuaBinding::nativeCallback<advance_air_path>},
-        {"find_path", &LuaBinding::nativeCallback<find_path>},
-        {"set_cell_rule", &LuaBinding::nativeCallback<set_cell_rule>},
-        {"find_path_to_range", &LuaBinding::nativeCallback<find_path_to_range>},
-        {"find_path_to_unit_range", &LuaBinding::nativeCallback<find_path_to_unit_range>},
-        {"place_unit", &LuaBinding::nativeCallback<place_unit>},
-        {"move_unit", &LuaBinding::nativeCallback<move_unit>},
-        {"release_unit", &LuaBinding::nativeCallback<release_unit>},
-        {"advance_path", &LuaBinding::nativeCallback<advance_path>},
-        {"cell_size_mm", &LuaBinding::nativeCallback<cell_size_mm>},
-        {"unit_radius_mm", &LuaBinding::nativeCallback<unit_radius_mm>},
-        {"map_version", &LuaBinding::nativeCallback<map_version>},
-        {"close", &LuaBinding::nativeCallback<close>},
+        {"set_air_obstacle", &navigationResultCallback<set_air_obstacle>},
+        {"remove_air_obstacle", &navigationResultCallback<remove_air_obstacle>},
+        {"find_air_path", &navigationResultCallback<find_air_path>},
+        {"sweep_air", &navigationResultCallback<sweep_air>},
+        {"move_air", &navigationResultCallback<move_air>},
+        {"advance_air_path", &navigationResultCallback<advance_air_path>},
+        {"find_path", &navigationResultCallback<find_path>},
+        {"set_cell_rule", &navigationResultCallback<set_cell_rule>},
+        {"find_path_to_range", &navigationResultCallback<find_path_to_range>},
+        {"find_path_to_unit_range", &navigationResultCallback<find_path_to_unit_range>},
+        {"place_unit", &navigationResultCallback<place_unit>},
+        {"move_unit", &navigationResultCallback<move_unit>},
+        {"release_unit", &navigationResultCallback<release_unit>},
+        {"advance_path", &navigationResultCallback<advance_path>},
+        {"cell_size_mm", &navigationResultCallback<cell_size_mm>},
+        {"unit_radius_mm", &navigationResultCallback<unit_radius_mm>},
+        {"map_version", &navigationResultCallback<map_version>},
+        {"close", &navigationResultCallback<close>},
         {nullptr, nullptr},
     };
     LuaBinding::registerUserdata<LuaNavigationContext>(state, kContextMeta.c_str(), methods);
@@ -1177,13 +1231,13 @@ extern "C" int luaopen_flywow_navigation_native(lua_State *state)
         return luaL_error(state, "%s", failure);
 
     static const luaL_Reg functions[] = {
-        {"load_navigation_profiles", &LuaBinding::nativeCallback<load_navigation_profiles>},
+        {"load_navigation_profiles", &navigationResultCallback<load_navigation_profiles>},
         {nullptr, nullptr},
     };
     static const luaL_Reg map_functions[] = {
-        {"load_map", &LuaBinding::nativeCallback<load_map>},
-        {"query_cell", &LuaBinding::nativeCallback<query_cell>},
-        {"new_context", &LuaBinding::nativeCallback<new_context>},
+        {"load_map", &navigationResultCallback<load_map>},
+        {"query_cell", &navigationResultCallback<query_cell>},
+        {"new_context", &navigationResultCallback<new_context>},
         {nullptr, nullptr},
     };
     luaL_setfuncs(state, functions, 0);

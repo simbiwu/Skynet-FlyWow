@@ -7,7 +7,10 @@
 ---@field y_mm integer 世界高度 Y，整数毫米；地面移动由地图归一化，空中由调用方指定。
 ---@field z_mm integer 世界 Z，整数毫米；不是 Grid 下标。
 
----@class FlyWowNavigationError
----@field code string 稳定机器错误码；按此字段分支，不解析文案。
----@field position? FlyWowNavigationPosition 空中推进预算失败时最后提交位置；其它错误可无此字段。
----@field message string 诊断上下文；只用于日志，不进入业务判断。
+---@class FlyWowNavigationErrorDetails
+---@field position? FlyWowNavigationPosition 空中推进失败时的最后提交位置，位于失败结果 details 中。
+
+---@class FlyWowNavigationFailure:FlyWowFailure
+---@field details? FlyWowNavigationErrorDetails 推进失败的部分提交诊断；普通参数错误可无此字段。
+
+---@alias FlyWowNavigationResult<T> FlyWowSuccess<T>|FlyWowNavigationFailure

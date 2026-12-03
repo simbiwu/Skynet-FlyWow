@@ -95,8 +95,8 @@ def check_references() -> list[str]:
         if text is not None and not re.search(r"[\u3400-\u9fff]", text):
             errors.append(f"{relative}: reference 缺少中文正文")
 
-    # 检查两个主 Skill 中显式写出的 references 相对链接。
-    for skill_relative in (list(SKILLS)[0], list(SKILLS)[2]):
+    # 三个入口都可能按任务路由到 reference；教学正文拆分后也必须检查其目标。
+    for skill_relative in SKILLS:
         skill_path = ROOT / skill_relative
         text, read_errors = read_utf8(skill_path)
         errors.extend(read_errors)

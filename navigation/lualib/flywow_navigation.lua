@@ -15,10 +15,10 @@
 ---@alias FlyWowNavigationAdvanceStatus "moving"|"reached"|"blocked"
 
 ---@class FlyWowNavigationPath
----@field status fun(self:FlyWowNavigationPath):FlyWowNavigationPathStatus?,FlyWowNavigationError? 查询终点 reached/partial；不是推进状态。
----@field count fun(self:FlyWowNavigationPath):integer?,FlyWowNavigationError? 点数；只读、不 yield。
----@field world_point fun(self:FlyWowNavigationPath,index:integer):FlyWowNavigationPosition?,FlyWowNavigationError? 下标从 1 开始；越界返回 nil,error。
----@field length_mm fun(self:FlyWowNavigationPath):integer?,FlyWowNavigationError? XZ 路径长度；毫米。
+---@field status fun(self:FlyWowNavigationPath):FlyWowNavigationResult<FlyWowNavigationPathStatus> 查询终点 reached/partial；不是推进状态。
+---@field count fun(self:FlyWowNavigationPath):FlyWowNavigationResult<integer> 点数；只读、不 yield。
+---@field world_point fun(self:FlyWowNavigationPath,index:integer):FlyWowNavigationResult<FlyWowNavigationPosition> 下标从 1 开始；越界返回失败结果。
+---@field length_mm fun(self:FlyWowNavigationPath):FlyWowNavigationResult<integer> XZ 路径长度；毫米。
 
 ---@class FlyWowNavigationAdvanceRequest
 ---@field unit_id integer 静态 Unit 类型 ID；每次调用从当前 Registry 查询。
@@ -93,24 +93,24 @@
 ---@field time_denominator string 十进制 uint64 正分母；段参数为两者之比。
 
 ---@class FlyWowNavigationContext
----@field set_air_obstacle fun(self:FlyWowNavigationContext,request:FlyWowNavigationAirSetRequest):boolean?,FlyWowNavigationError? 状态设置不表示扫掠；失败旧索引完整。
----@field remove_air_obstacle fun(self:FlyWowNavigationContext,request:FlyWowNavigationAirRemoveRequest):boolean?,FlyWowNavigationError? 幂等释放本 Context 对象。
----@field find_air_path fun(self:FlyWowNavigationContext,request:FlyWowNavigationAirFindRequest):FlyWowNavigationPath?,FlyWowNavigationError? 固定高度八邻接规划，动态变化后移动仍重验。
----@field sweep_air fun(self:FlyWowNavigationContext,request:FlyWowNavigationAirSweepRequest):FlyWowNavigationAirSweepResult?,FlyWowNavigationError? 连续盒体只读查询；预算错误不伪装 clear。
----@field move_air fun(self:FlyWowNavigationContext,request:FlyWowNavigationAirMoveRequest):FlyWowNavigationPosition?,FlyWowNavigationError? 全成或全不成，保留原 AABB 尺寸。
----@field advance_air_path fun(self:FlyWowNavigationContext,request:FlyWowNavigationAirAdvanceRequest):FlyWowNavigationAdvanceResult?,FlyWowNavigationError? blocked 返回合法前缀；预算错误的 error.position 为已提交位置。
----@field set_cell_rule fun(self:FlyWowNavigationContext,grid_x:integer,grid_z:integer,rule:FlyWowNavigationCellRule):boolean?,FlyWowNavigationError? 运行时设置当前 Battle 的单格重叠规则；default 清除覆盖。
----@field find_path fun(self:FlyWowNavigationContext,unit_id:integer,start:FlyWowNavigationPosition,goal:FlyWowNavigationPosition,unit_instance_id:integer,allow_partial?:boolean):FlyWowNavigationPath?,FlyWowNavigationError?
----@field find_path_to_range fun(self:FlyWowNavigationContext,unit_id:integer,start:FlyWowNavigationPosition,target:FlyWowNavigationPosition,range_mm:integer,unit_instance_id:integer,allow_partial?:boolean):FlyWowNavigationPath?,FlyWowNavigationError? 以目标中心为圆心的通用导航范围查询，不代表战斗攻击规则。
----@field find_path_to_unit_range fun(self:FlyWowNavigationContext,mover_unit_id:integer,start_world:FlyWowNavigationPosition,target_unit_id:integer,target_world:FlyWowNavigationPosition,unit_instance_id:integer,allow_partial?:boolean):FlyWowNavigationPath?,FlyWowNavigationError? 双方导航半径限定不可重叠距离，Grid 对角线容差适配离散终点；不读取攻击距离。
----@field place_unit fun(self:FlyWowNavigationContext,unit_id:integer,unit_instance_id:integer,position:FlyWowNavigationPosition):FlyWowNavigationPosition?,FlyWowNavigationError? 提交出生占位；失败保留原占位。
----@field move_unit fun(self:FlyWowNavigationContext,unit_id:integer,unit_instance_id:integer,from_world:FlyWowNavigationPosition,to_world:FlyWowNavigationPosition):FlyWowNavigationPosition?,FlyWowNavigationError? 复验并提交移动子步；成功返回 Y 按地表归一化的世界位置。
----@field release_unit fun(self:FlyWowNavigationContext,unit_instance_id:integer):boolean?,FlyWowNavigationError? 释放该实例在当前 Context 中占用的格子。
----@field advance_path fun(self:FlyWowNavigationContext,request:FlyWowNavigationAdvanceRequest):FlyWowNavigationAdvanceResult?,FlyWowNavigationError?
----@field unit_radius_mm fun(self:FlyWowNavigationContext,unit_id:integer):integer?,FlyWowNavigationError? 读取当前 Registry 中该 Unit 类型的导航半径。
----@field map_version fun(self:FlyWowNavigationContext):integer?,FlyWowNavigationError? 读取 Context 固定地图的资产版本。
----@field cell_size_mm fun(self:FlyWowNavigationContext):integer?,FlyWowNavigationError? 读取 Context 所持地图的正方形格子边长，单位为毫米。
----@field close fun(self:FlyWowNavigationContext) 幂等释放大块 Context 内存，无返回值；GC 兜底析构 userdata。
+---@field set_air_obstacle fun(self:FlyWowNavigationContext,request:FlyWowNavigationAirSetRequest):FlyWowNavigationResult<boolean> 状态设置不表示扫掠；失败旧索引完整。
+---@field remove_air_obstacle fun(self:FlyWowNavigationContext,request:FlyWowNavigationAirRemoveRequest):FlyWowNavigationResult<boolean> 幂等释放本 Context 对象。
+---@field find_air_path fun(self:FlyWowNavigationContext,request:FlyWowNavigationAirFindRequest):FlyWowNavigationResult<FlyWowNavigationPath> 固定高度八邻接规划，动态变化后移动仍重验。
+---@field sweep_air fun(self:FlyWowNavigationContext,request:FlyWowNavigationAirSweepRequest):FlyWowNavigationResult<FlyWowNavigationAirSweepResult> 连续盒体只读查询；预算错误不伪装 clear。
+---@field move_air fun(self:FlyWowNavigationContext,request:FlyWowNavigationAirMoveRequest):FlyWowNavigationResult<FlyWowNavigationPosition> 全成或全不成，保留原 AABB 尺寸。
+---@field advance_air_path fun(self:FlyWowNavigationContext,request:FlyWowNavigationAirAdvanceRequest):FlyWowNavigationResult<FlyWowNavigationAdvanceResult> blocked 返回合法前缀；预算错误的 details.position 为已提交位置。
+---@field set_cell_rule fun(self:FlyWowNavigationContext,grid_x:integer,grid_z:integer,rule:FlyWowNavigationCellRule):FlyWowNavigationResult<boolean> 运行时设置当前 Battle 的单格重叠规则；default 清除覆盖。
+---@field find_path fun(self:FlyWowNavigationContext,unit_id:integer,start:FlyWowNavigationPosition,goal:FlyWowNavigationPosition,unit_instance_id:integer,allow_partial?:boolean):FlyWowNavigationResult<FlyWowNavigationPath>
+---@field find_path_to_range fun(self:FlyWowNavigationContext,unit_id:integer,start:FlyWowNavigationPosition,target:FlyWowNavigationPosition,range_mm:integer,unit_instance_id:integer,allow_partial?:boolean):FlyWowNavigationResult<FlyWowNavigationPath> 以目标中心为圆心的通用导航范围查询，不代表战斗攻击规则。
+---@field find_path_to_unit_range fun(self:FlyWowNavigationContext,mover_unit_id:integer,start_world:FlyWowNavigationPosition,target_unit_id:integer,target_world:FlyWowNavigationPosition,unit_instance_id:integer,allow_partial?:boolean):FlyWowNavigationResult<FlyWowNavigationPath> 双方导航半径限定不可重叠距离，Grid 对角线容差适配离散终点；不读取攻击距离。
+---@field place_unit fun(self:FlyWowNavigationContext,unit_id:integer,unit_instance_id:integer,position:FlyWowNavigationPosition):FlyWowNavigationResult<FlyWowNavigationPosition> 提交出生占位；失败保留原占位。
+---@field move_unit fun(self:FlyWowNavigationContext,unit_id:integer,unit_instance_id:integer,from_world:FlyWowNavigationPosition,to_world:FlyWowNavigationPosition):FlyWowNavigationResult<FlyWowNavigationPosition> 复验并提交移动子步；成功返回 Y 按地表归一化的世界位置。
+---@field release_unit fun(self:FlyWowNavigationContext,unit_instance_id:integer):FlyWowNavigationResult<boolean> 释放该实例在当前 Context 中占用的格子。
+---@field advance_path fun(self:FlyWowNavigationContext,request:FlyWowNavigationAdvanceRequest):FlyWowNavigationResult<FlyWowNavigationAdvanceResult>
+---@field unit_radius_mm fun(self:FlyWowNavigationContext,unit_id:integer):FlyWowNavigationResult<integer> 读取当前 Registry 中该 Unit 类型的导航半径。
+---@field map_version fun(self:FlyWowNavigationContext):FlyWowNavigationResult<integer> 读取 Context 固定地图的资产版本。
+---@field cell_size_mm fun(self:FlyWowNavigationContext):FlyWowNavigationResult<integer> 读取 Context 所持地图的正方形格子边长，单位为毫米。
+---@field close fun(self:FlyWowNavigationContext):FlyWowNavigationResult<nil> 幂等释放大块 Context 内存，成功 value 为 nil；GC 兜底析构 userdata。
 
 ---@class FlyWowNavigationIdentity
 ---@field map_id integer BMAP 实际地图身份；不能忽略并只相信输入文件名。
@@ -126,10 +126,10 @@
 ---@field walkable boolean 静态 Walkable bit；不代表所有 Agent 都能站立。
 
 ---@class FlyWowNavigationModule
----@field load_navigation_profiles fun(profiles:FlyWowNavigationProfile[]):boolean?,FlyWowNavigationError? 校验并原子替换导航配置；存在未关闭/未回收的 Context 时返回 PROFILES_IN_USE。
----@field load_map fun(path:string,airnav_path?:string):FlyWowNavigationIdentity?,FlyWowNavigationError? 加载并按 map_id 替换当前地图；执行文件 I/O；已有 Context 保留旧地图。
----@field query_cell fun(map_id:integer,map_version:integer,position:FlyWowNavigationPosition):FlyWowNavigationCell?,FlyWowNavigationError? 只读同步查询；Registry 查找短锁。
----@field new_context fun(map_id:integer,air_limits?:FlyWowNavigationAirLimits):FlyWowNavigationContext?,FlyWowNavigationError? 固定当前地图并分配私有 scratch/occupancy；不缓存 Profile，返回调用方独占 userdata.
+---@field load_navigation_profiles fun(profiles:FlyWowNavigationProfile[]):FlyWowNavigationResult<boolean> 校验并原子替换导航配置；存在未关闭/未回收的 Context 时返回 PROFILES_IN_USE。
+---@field load_map fun(path:string,airnav_path?:string):FlyWowNavigationResult<FlyWowNavigationIdentity> 加载并按 map_id 替换当前地图；执行文件 I/O；已有 Context 保留旧地图。
+---@field query_cell fun(map_id:integer,map_version:integer,position:FlyWowNavigationPosition):FlyWowNavigationResult<FlyWowNavigationCell> 只读同步查询；Registry 查找短锁。
+---@field new_context fun(map_id:integer,air_limits?:FlyWowNavigationAirLimits):FlyWowNavigationResult<FlyWowNavigationContext> 固定当前地图并分配私有 scratch/occupancy；不缓存 Profile，返回调用方独占 userdata.
 
 --- Lua 对外入口：把稳定的 FlyWow Navigation 合同转交给 Native 实现。
 ---

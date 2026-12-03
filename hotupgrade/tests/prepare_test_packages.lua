@@ -8,6 +8,7 @@ assert(os.execute("mkdir -p " .. host_root .. "lualib/battle/state_sync " .. hos
 --- 创建测试发布包文件并写入源码；写入失败立即中止夹具生成。
 ---@param path string 测试发布包中的相对文件路径；本函数在对应目录创建文件。
 ---@param source string 要写入的测试源码；本函数完整写入该文件。
+---@return nil 无返回值；场景断言或文件操作失败会终止测试。
 local function write(path, source)
     local output = assert(io.open(path, "wb")) -- 写入测试发布包文件的句柄；函数返回前关闭它。
     assert(output:write(source))

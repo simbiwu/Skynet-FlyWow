@@ -4,9 +4,13 @@
 
 ---@alias GatewayTransport "tcp"|"websocket"
 
+---@class GatewayNativeError
+---@field code string Native 参数、证明或生命周期错误码。
+---@field message string 诊断文本；不得解析它决定握手流程。
+
 ---@class GatewayCryptoContext
 ---@field close fun(self: GatewayCryptoContext) 清除 Native 握手资源。
----@field verify fun(self: GatewayCryptoContext, proof: string): string|nil, table|nil 校验证明，返回 READY 或错误。
+---@field verify fun(self: GatewayCryptoContext, proof: string): string|nil, GatewayNativeError|nil 校验证明，返回 READY 或错误。
 
 --- 每条连接独占的握手状态，由 Worker 持有。
 ---@class HandshakeContext
@@ -75,7 +79,7 @@
 
 ---@class GatewayOutboundMessage
 ---@field gateway_epoch string Gateway 启动时生成的身份，拒绝前一实例迟到的响应。
----@field connection_id integer 正数由所属 Worker 定位一条连接。0 发给 Listener 时广播给实例内已就绪连接。
+---@field connection_id integer 正数由 Gateway 路由给所属 Worker，0 表示广播给实例内已就绪连接。
 ---@field command_id integer registry 中声明 response_type 的正整数命令 ID。
 ---@field data table 已构造的业务 response 或主动 Push message；Gateway 只负责编码。
 

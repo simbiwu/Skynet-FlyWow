@@ -15,7 +15,8 @@ end
 local crypto = {}
 -- 替身保持Native对象合同，失败可控；不执行I/O。
 ---@param hello string Gateway 输入的完整 HELLO 字节；替身只用它创建密码对象。
----@return userdata, string 测试用 userdata 与固定 SERVER_CHALLENGE 字节。
+---@return file* native io.tmpfile 创建的文件 userdata；测试临时替换其元表模拟密码对象。
+---@return string challenge 固定 SERVER_CHALLENGE 字节。
 function crypto.create_context(hello)
     -- 使用独占文件 userdata 模拟 Native 类型；替身只验证状态机，不执行密码运算。
     local native = assert(io.tmpfile())

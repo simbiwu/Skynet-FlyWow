@@ -17,8 +17,8 @@ description: 实现或评审 Skynet-FlyWow 源码、脚本、配置、协议、�
 | Lua、Skynet Service、协程、消息或时钟 | `references/Lua与Skynet.md` |
 | C/C++、Lua Binding、Native 内存、ABI 或并发 | `references/C++与Native.md` |
 | 新增或实质修改 Service/普通 Lua 模块；状态迁移、在线发布 | `references/热更新与兼容.md` |
-| 配置、协议、网络输入、二进制资产、生成与发布 | `references/配置协议与资产.md` |
-| Shell、CMake、构建或 CI 命令 | `references/Shell与验证.md` |
+| 配置、协议、网络输入、二进制资产、生成与发布；Unity/H5 跨端数据 | `references/配置协议与资产.md` |
+| Shell、Python/PowerShell 执行工具、CMake、构建或 CI 命令 | `references/Shell与验证.md` |
 | 行为修改、修复、测试设计、性能或确定性结论 | `references/测试与证据.md` |
 
 只改注释、排版或规则时读取对应资料，不强制加载无关语言和发布规则。设计、复杂审计和调试方法使用 Engineering Workflow；教程方法使用 Teaching Skill，技术代码仍遵守本 Skill。

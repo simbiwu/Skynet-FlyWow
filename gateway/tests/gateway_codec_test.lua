@@ -59,7 +59,7 @@ local function registry(commands)
     }
 end
 -- 断言 Codec 返回指定错误码，覆盖稳定失败合同。
----@param result FlyWowResult Codec 操作返回的成功或失败结果。
+---@param result FlyWowResult<any> Codec 操作返回的成功或失败结果。
 ---@param code string 当前测试要求的机器可读失败码。
 ---@return nil 结果不是指定失败码时立即让测试失败。
 local function failed(result, code)

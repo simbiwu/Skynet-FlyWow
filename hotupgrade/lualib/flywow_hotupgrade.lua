@@ -593,7 +593,7 @@ end
 ---@param source integer Skynet 消息头中的真实发送方 handle；传给 handle_upgrade 核对 Controller 身份。
 ---@param command FlyWowHotUpgradeServiceCommand RPC 解包得到的热更阶段名，随后传给 handle_upgrade 分派。
 ---@param request FlyWowHotUpgradeControlRequest RPC 解包得到的批次请求；包含批次身份，Update 时还携带候选源码。
----@return nil 回复 FlyWowResult；异常转换沿用 HU_CONTROL_FAILED 和原有 Abort/Finish 清理
+---@return nil 回复 FlyWowResult<any>；异常转换沿用 HU_CONTROL_FAILED 和原有 Abort/Finish 清理
 local function dispatch_upgrade_command(session, source, command, request)
     -- handle_upgrade 或业务回调可能抛错；转换为 HU_CONTROL_FAILED 后按命令决定回滚或只清理已完成记录。
     local control_succeeded, control_result = pcall(handle_upgrade, command, request, source)

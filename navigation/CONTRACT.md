@@ -10,7 +10,7 @@ Native/Lua 使用整数毫米世界坐标 `{x_mm,y_mm,z_mm}`。X/Z 决定归格�
 
 ## Lua 入口
 
-| API | 成功结果 | 用途与副作用 |
+| API | 成功载荷 value | 用途与副作用 |
 | --- | --- | --- |
 | load_map(path[,airnav_path]) | {map_id,map_version,content_sha256} | 校验后按 map_id 替换当前地图；已有 Context 继续持有旧地图 |
 | `query_cell(id,version,worldPosition)` | Cell 查询 record | 只读查询；返回 grid 调试下标、高度、Area、Clearance、walkable |
@@ -24,10 +24,10 @@ Native/Lua 使用整数毫米世界坐标 `{x_mm,y_mm,z_mm}`。X/Z 决定归格�
 | `context:cell_size_mm()` | 整数毫米边长 | 只读地图尺度 |
 | context:unit_radius_mm(unit_id) | 整数毫米半径 | 读取当前 NavigationProfile Registry；只服务导航 |
 | context:map_version() | 地图资产版本 | 读取本 Context 固定地图的实际版本 |
-| `context:close()` | 无返回值 | 幂等释放 Context；后续访问返回关闭错误 |
+| `context:close()` | nil | 幂等释放 Context；后续访问返回关闭错误 |
 | `path:count()` / `world_point(index)` / `length_mm()` | 点数/位置/整数长度 | Path 独占世界点和推进 cursor；不能跨单位共享推进状态 |
 
-参数 record、稳定错误码和边界检查以 `native/navigation_binding.cpp` 为实现合同。所有公开 Binding API 的失败——包括参数类型/范围错误、地图未加载、越界、不可达、动态占用和 Context 已关闭——统一返回 `nil, {code,message}`，不通过 Lua 错误机制抛出。调用方必须检查第一个返回值，并按稳定 `code` 处理；`message` 只用于诊断。Native 查询不执行 Skynet yield。
+参数 record、稳定错误码和边界检查以 `native/navigation_binding.cpp` 为实现合同。所有公开 Binding API 的失败——包括参数类型/范围错误、地图未加载、越界、不可达、动态占用和 Context 已关闭——统一返回 `FlyWowResult<T>`：成功 `{ok=true,value=载荷}`，失败 `{ok=false,code,message,details?}`，不通过 Lua 错误机制抛出。调用方必须先检查结果的 `ok`，成功后读取 `value`，失败时读取 `code` / `message` / `details`，并按稳定 `code` 处理；`message` 只用于诊断。Native 查询不执行 Skynet yield。
 
 `context:set_cell_rule(x,z,rule)` 使用零基 Grid 坐标；`rule` 为 `"allow"`、`"block"` 或 `"default"`。它只影响当前 Battle Context；`default` 清除该格覆盖，恢复默认允许重叠行为。未设置规则时无需额外配置。规则只约束已有其他单位时是否允许重叠，不会封闭空格；修改规则不移动已经占位的单位，后续寻路和移动检查使用新规则。
 
@@ -41,7 +41,7 @@ Context 构造按 Cell 数分配 dense scratch，地图变大和同时 Battle �
 
 ## Native Binding 实现边界
 
-导航通过 `lua-binding/` 的 LuaBinding/LuaTable 读取参数、创建结果和管理 userdata，不直接维护 Lua 栈。Lua API、坐标与领域错误码保持上述合同。C++ 入口只交给初始化适配器；普通失败正常返回，C++ exception 在统一入口转为 INTERNAL_ERROR。
+导航通过 `lua-binding/` 的 LuaBinding/LuaTable 读取参数、创建结果和管理 userdata，领域回调不直接维护 Lua 栈；统一的 navigationResultCallback 仅在注册边界将私有 Binding 载荷/诊断转换为 FlyWowResult，覆盖模块、Context、Path 和异常出口。Lua API、坐标与领域错误码保持上述合同。C++ 入口只交给初始化适配器；普通失败正常返回，C++ exception 在统一入口转为 INTERNAL_ERROR。
 
 Context/Path 使用统一类型核验与 GC。close 幂等释放 Context 大块内存；已关闭的 Context 返回 CONTEXT_CLOSED。重复 GC 不重复析构，不匹配或已经析构的 userdata 返回 INVALID_ARGUMENT。
 
@@ -61,7 +61,7 @@ mover_unit_instance_id[, allow_partial]) 按双方当前 NavigationProfile 的�
 Battle 独立按 UnitProfile.combat.attack_range_mm 判定是否攻击；该值是中心点间最大 XZ 距离。
 
 部分路径参数省略、nil、false 均关闭；错误类型返回 INVALID_ARGUMENT。
-成功结果可调用 `path:status()`：`reached` 表示终点满足查询目标；`partial` 表示
+成功载荷 Path 可调用 `path:status()`，该方法同样返回 FlyWowResult，其 value 为：`reached` 表示终点满足查询目标；`partial` 表示
 搜索耗尽后返回最接近目标中心的可达合法格（单位查询排除体型内部）。距离相同按
 最低已走成本、稳定格子索引选择。默认关闭；非法参数、越界、非法起点不会转为成功。
 没有更接近目标的实际移动仍返回 NO_PATH。精确终点不可站立时默认返回
@@ -114,7 +114,7 @@ body 为非负 uint32 `{radius_mm,half_height_mm}`，代表 XZ 对称轴对齐�
 
 A* 固定 1000/1414 直/斜成本、固定邻居顺序；同 f 优先较大 g，再按格号。每条参与松弛的边、起终点连接及平滑都使用完整扫掠，斜走不穿角。查询返回的尺寸、高度和静态快照随 Path 保存，不能混用 ground/air 推进。Path 不借用 scratch，也不管理动态对象。动态变化之后每次移动仍复验，不自动重规划。
 
-推进按整数平方根向下取整的 XZ 段长累计 stride，插值向段起点截断；不是每轴独立走 stride。对象必须匹配 Path 的盒尺寸、固定高度和 cursor 实际位置。已完成段逐段提交，后段 BLOCKED 返回成功的 blocked 结果及合法前缀；预算失败返回明确错误，合法前缀和 cursor 同样保留，Lua error.position 给出实际已提交位置。单次 move 失败旧 AABB/索引不变。set/move 先完成参数、范围、碰撞及容量校验，再更新对象和关联；普通失败保留旧状态。OOM 属于系统资源耗尽，不承诺恢复或旧状态完整。
+推进按整数平方根向下取整的 XZ 段长累计 stride，插值向段起点截断；不是每轴独立走 stride。对象必须匹配 Path 的盒尺寸、固定高度和 cursor 实际位置。已完成段逐段提交，后段 BLOCKED 返回成功的 blocked 结果及合法前缀；预算失败返回明确错误，合法前缀和 cursor 同样保留，Lua result.details.position 给出实际已提交位置。单次 move 失败旧 AABB/索引不变。set/move 先完成参数、范围、碰撞及容量校验，再更新对象和关联；普通失败保留旧状态。OOM 属于系统资源耗尽，不承诺恢复或旧状态完整。
 
 ## 空中资源和失败
 
@@ -130,8 +130,22 @@ Context 单 owner 顺序使用；共享静态图不可变，不共享全局查�
 
 `new_context(map_id,air_limits)` 可调低 expanded/nodes/buckets/tests/path_points/objects/object_links/links，不可调高、不可为零；Native setAirLimits 只允许首次空中操作前调用。预算在超额工作之前检查，覆盖 A*、Sweep、连接、构造、平滑及整次多段推进；嵌套调用不重置。平滑耗尽可保留已验证原路线，不返回未经验证捷径。
 
-稳定错误：INVALID_AIR_ASSET（格式）、ASSET_MISMATCH（配对）、SEARCH_BUDGET_EXCEEDED（展开/节点）、QUERY_BUDGET_EXCEEDED（桶/tests）、CAPACITY_EXCEEDED（已配置的资源容量）、NO_PATH（完整搜索无路）、BLOCKED（移动碰撞），以及现有参数/IO/越界错误。Lua 始终 nil,{code,message}；预算耗尽不能表示 NO_PATH/clear。Binding 由统一 nativeCallback 阻止 C++ 异常穿出 Lua 边界；不再将 bad_alloc 映射为容量业务错误，也不为 OOM 增加局部恢复。普通异常沿统一入口返回 INTERNAL_ERROR；OOM 后不承诺继续运行。
+稳定错误：INVALID_AIR_ASSET（格式）、ASSET_MISMATCH（配对）、SEARCH_BUDGET_EXCEEDED（展开/节点）、QUERY_BUDGET_EXCEEDED（桶/tests）、CAPACITY_EXCEEDED（已配置的资源容量）、NO_PATH（完整搜索无路）、BLOCKED（移动碰撞），以及现有参数/IO/越界错误。Lua 始终返回单个 FlyWowResult；预算耗尽不能表示 NO_PATH/clear。Binding 由统一 nativeCallback 阻止 C++ 异常穿出 Lua 边界；不再将 bad_alloc 映射为容量业务错误，也不为 OOM 增加局部恢复。普通异常沿统一入口返回 INTERNAL_ERROR；OOM 后不承诺继续运行。
 
 单次预算不等于耗时 SLA，也不限制宿主发起的每帧请求数。应用负责帧预算、请求数量、同时移动顺序和重新规划时机。本次不接入 Frame Core、Battle 或弹丸业务。
 
 load_map返回的content_sha256是已校验完整BMAP字节的64字符小写SHA-256。加载阶段计算一次，查询不重复hash；BMAP字节布局不变。宿主可在启动阶段对照发布清单拒绝同ID/版本但内容不同的资产。
+
+## FlyWowResult 接入示例
+
+```lua
+local result = navigation.new_context(map_id)
+if not result.ok then
+    return result -- 保留稳定错误码及诊断，交由当前业务流程处理。
+end
+local context = result.value -- 当前 Battle 独占会话，结束时显式 close。
+local closed = context:close()
+-- close 成功时 closed.ok 为 true，closed.value 为 nil；重复关闭同样成功。
+```
+
+原生模块与 Lua 入口返回完全相同的结果格式。没有双返回兼容层；旧调用方需与本版本共同迁移。userdata 元方法 __gc 与模块加载协议仍遵守 Lua 固定 ABI，不属于业务方法返回合同。

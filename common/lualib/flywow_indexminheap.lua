@@ -7,7 +7,14 @@
 --- 堆操作不做 I/O，也不主动 yield。比较函数如果报错，错误会传给调用方，已改动的位置可能只调整了一半。
 local M = {}
 
+---@class FlyWowIndexMinHeapEntry
+---@field key any 唯一非 nil、非 NaN 的表键；用于在 indices 中反查。
+---@field value any 非 nil 载荷；可以为 false 或调用方继续持有的 table。
+
 ---@class FlyWowIndexMinHeap
+---@field items FlyWowIndexMinHeapEntry[] 当前连续堆数组；首项优先级最高。
+---@field indices table<any,integer> 键到当前数组下标的索引；交换和删除时同步维护。
+---@field less fun(a:any,b:any):boolean 构造时注入的严格弱序比较器，不得 yield 或修改堆。
 local Heap = {}
 Heap.__index = Heap
 

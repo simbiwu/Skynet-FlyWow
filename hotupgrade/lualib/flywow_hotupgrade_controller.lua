@@ -10,20 +10,21 @@ local flywow_result = require "flywow_result"
 local hotupgrade_common = require "flywow_hotupgrade_common"
 
 -- Controller 对外提供初始化、Service 生命周期协调和热更批次管理操作。
+-- 路径、索引与计数在 initialize 成功后建立；调用其余管理操作前先完成初始化。
 ---@class FlyWowHotUpgradeController
----@field root_path string 已解析的宿主目录；正式文件读取、部署和恢复共用此根。
----@field patch_root string 受信 Patch 根目录；begin 的相对发布目录从此解析。
----@field service_path string 宿主根目录下区分 Service 入口和普通模块的相对路径。
----@field service_registrations table<integer, FlyWowHotUpgradeRegisteredService> 按真实 Service handle 索引的登记信息。
----@field native_creations_in_flight integer 仍在等待原生 skynet.newservice 返回的受管理创建数。
----@field service_creations table<integer, FlyWowHotUpgradeServiceCreation> 已返回真实 handle、尚未登记或取消的创建记录。
----@field early_exit_handles table<integer, boolean> 创建接口返回前收到的退出 handle 集合。
----@field service_registration_waiters table<thread, boolean> 等待创建 handle 与 register 来源匹配的协程集合。
----@field module_load_permits table<string, table> 尚未登记或取消的普通模块首次加载许可。
----@field module_permit_sequence integer Controller 内递增的首次加载许可序号。
----@field batch_sequence integer Controller 内递增的批次序号。
----@field lifecycle_gate_waiters table<thread, boolean> Update 门禁暂停的创建或首次加载协程。
----@field unique_service_entries table<string, FlyWowHotUpgradeUniqueServiceEntry> 唯一 Service 名到共享创建结果的映射。
+---@field root_path? string 已解析的宿主目录；正式文件读取、部署和恢复共用此根。
+---@field patch_root? string 受信 Patch 根目录；begin 的相对发布目录从此解析。
+---@field service_path? string 宿主根目录下区分 Service 入口和普通模块的相对路径。
+---@field service_registrations? table<integer, FlyWowHotUpgradeRegisteredService> 按真实 Service handle 索引的登记信息。
+---@field native_creations_in_flight? integer 仍在等待原生 skynet.newservice 返回的受管理创建数。
+---@field service_creations? table<integer, FlyWowHotUpgradeServiceCreation> 已返回真实 handle、尚未登记或取消的创建记录。
+---@field early_exit_handles? table<integer, boolean> 创建接口返回前收到的退出 handle 集合。
+---@field service_registration_waiters? table<thread, boolean> 等待创建 handle 与 register 来源匹配的协程集合。
+---@field module_load_permits? table<string, table> 尚未登记或取消的普通模块首次加载许可。
+---@field module_permit_sequence? integer Controller 内递增的首次加载许可序号。
+---@field batch_sequence? integer Controller 内递增的批次序号。
+---@field lifecycle_gate_waiters? table<thread, boolean> Update 门禁暂停的创建或首次加载协程。
+---@field unique_service_entries? table<string, FlyWowHotUpgradeUniqueServiceEntry> 唯一 Service 名到共享创建结果的映射。
 ---@field active_batch? FlyWowHotUpgradeBatch 当前唯一活动批次。
 ---@field last_batch? FlyWowHotUpgradeBatch 最近结束并供 status 查询的批次。
 ---@field initialize fun(controller_config: FlyWowHotUpgradeControllerConfig): FlyWowResult<nil> 校验路径并初始化唯一 Controller。
@@ -115,6 +116,7 @@ end
 --- 例如 lualib/player/logic.lua 转成 lualib.player.logic；非法扩展名或反斜杠返回 nil。
 ---@param relative_path string 相对发布包根目录的普通 Lua 文件路径；本函数去掉 .lua 并把 / 换成 .。
 ---@return string|nil relative_module_name 去掉 .lua 并转为点分隔的模块名；路径不合法时为 nil。
+---@return integer? replacements 有效路径同时返回 gsub 的替换次数；内部调用者只取第一个结果。
 local function cache_alias_from_path(relative_path)
     if relative_path:sub(-4) ~= ".lua" or relative_path:find("\\", 1, true) then
         return nil
@@ -135,11 +137,11 @@ end
 ---@field service_patch? FlyWowHotUpgradeServicePatchSource 引用本批唯一固定的 Service Patch 记录；Update 源码与错误路径均从这里读取
 ---@field exited? boolean 原生 MONITOR 已确认目标退出；保留结果快照，停止对其发送控制消息
 ---@field participated? boolean 是否已进入本批控制流程，决定失败时是否发送 Abort
----@field hotupgrade_result? FlyWowResult 本目标本批的汇总结果；失败或退出时提前写入，成功由 Finish 写入，恢复失败可覆盖为恢复结果
+---@field hotupgrade_result? FlyWowResult<any> 本目标本批的汇总结果；失败或退出时提前写入，成功由 Finish 写入，恢复失败可覆盖为恢复结果
 
 ---@class FlyWowHotUpgradeServiceResult
 ---@field service_handle integer 本批结果所属业务 Service 的真实 handle
----@field hotupgrade_result FlyWowResult 该目标的热更结果
+---@field hotupgrade_result FlyWowResult<any> 该目标的热更结果
 
 ---@class FlyWowHotUpgradeBatchStatus
 ---@field batch_id string 本批唯一身份
@@ -149,7 +151,7 @@ end
 ---@field target_service_count integer 当前匹配到的目标 Service 数；Prepare 期间可增长，Update 前确定最终数量
 ---@field current_service_handle? integer status 查询时当前或最近一次处理的业务 Service handle
 ---@field service_results FlyWowHotUpgradeServiceResult[] 各业务 Service 的处理结果
----@field error? FlyWowResult 本批失败诊断
+---@field error? FlyWowResult<any> 本批失败诊断
 
 ---@class FlyWowHotUpgradePatchFile
 ---@field host_relative_path string 相对于 Controller.root_path 的 Lua 文件路径；例如 lualib/player_logic.lua；部署和恢复都使用该路径
@@ -163,8 +165,8 @@ end
 ---@class FlyWowHotUpgradeBatch
 ---@field batch_id string 本批唯一身份
 ---@field patch_dir string begin 接受时固定的发布包目录；相对 Controller 的 patch_root，开始处理批次时从此目录读取源码
----@field modules FlyWowHotUpgradeModulePatch[] 本批读取并固定的普通模块源码；不携带文件恢复快照
----@field service_patches table<string, FlyWowHotUpgradeServicePatchSource> 本批读取并固定的 Service Patch，重匹配直接复用
+---@field modules? FlyWowHotUpgradeModulePatch[] 本批读取并固定的普通模块源码；不携带文件恢复快照
+---@field service_patches? table<string, FlyWowHotUpgradeServicePatchSource> 本批读取并固定的 Service Patch，重匹配直接复用
 ---@field phase string 本批当前阶段及终态
 ---@field service_results FlyWowHotUpgradeServiceResult[] 本批参与控制的 Service 结果；终态汇总并由 status 返回
 ---@field service_targets FlyWowHotUpgradeServiceTarget[] 本批匹配到的目标 Service 记录；Prepare 期间可增长，Update 前固定并保留参与记录
@@ -174,7 +176,7 @@ end
 ---@field target_service_count? integer 终态释放 service_targets 前保存的最终目标数；活动期间从目标列表计算
 ---@field current_service_handle? integer 当前或最近一次处理的业务 Service handle；status 对外返回此值
 ---@field waiter? thread 等待创建/登记或首次模块加载完成的批次协程
----@field error? FlyWowResult 本批首个失败或恢复失败结果
+---@field error? FlyWowResult<any> 本批首个失败或恢复失败结果
 
 ---@class FlyWowHotUpgradeManagementRequest
 ---@field path? string begin 的 Patch Root 相对目录
@@ -337,7 +339,7 @@ end
 ---@class FlyWowHotUpgradeUniqueServiceEntry
 ---@field waiters? table<thread, boolean> 等待同名首次创建结果的协程；创建协程统一唤醒后释放此表
 ---@field service_handle? integer 首次创建成功后保存的真实 Service handle，供后续调用复用
----@field error? FlyWowResult 首次创建失败时供等待者读取；失败项随后从唯一名映射移除
+---@field error? FlyWowResult<any> 首次创建失败时供等待者读取；失败项随后从唯一名映射移除
 
 ---@class FlyWowHotUpgradeModuleLoadPermit
 ---@field service_handle integer 获得许可的已登记 Service；退出时 Controller 按此来源清理许可
@@ -1307,7 +1309,7 @@ end
 --- 查询只读现有记录，不改变批次状态；找不到指定批次时返回 HU_BATCH_MISSING。
 ---@param controller FlyWowHotUpgradeController 已初始化并持有批次/登记记录的 Controller；本函数只读取这些记录生成视图。
 ---@param request FlyWowHotUpgradeManagementRequest 管理端 status 查询；带 batch_id 时附上该批结果，省略时只返回当前创建、加载和发布情况。
----@return FlyWowResult 查询成功包含 lifecycle；指定批次时另含 record，批次不存在时报告 HU_BATCH_MISSING
+---@return FlyWowResult<any> 查询成功包含 lifecycle；指定批次时另含 record，批次不存在时报告 HU_BATCH_MISSING
 local function handle_status_request(controller, request)
     -- 活动批次提供当前进度，last_batch 保留最近恢复诊断；查询只生成视图，不改变两份记录。
     local lifecycle_batch = controller.active_batch or controller.last_batch

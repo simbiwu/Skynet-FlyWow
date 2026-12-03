@@ -504,6 +504,7 @@ assert(target_control("abort", 7).ok and extra.value == original_value)
 --- 把测试用 Lua 依赖写入正式目录，供 new_modules 加载场景使用。
 ---@param name string 测试模块名；本函数在 lualib 下创建同名 Lua 文件。
 ---@param source string 测试模块源码；本函数完整写入新文件。
+---@return nil 无返回值；场景断言或文件操作失败会终止测试。
 local function write_new_module_fixture(name, source)
     local output = assert(io.open("build/hotupgrade-tests/host/lualib/" .. name .. ".lua", "wb")) -- 生成新模块 fixture 时打开的输出文件句柄。
     assert(output:write(source) and output:close())

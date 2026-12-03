@@ -1,5 +1,7 @@
 --- 失败报告后释放本批占用；下一批以失败后现场为基准。
 local scenario = assert(arg[1]) -- 命令行选择本文件要验证的恢复场景。
+---@param controller table 测试 Controller；通过 status 命令读取生命周期。
+---@return table lifecycle Controller 当前生命周期视图；测试核对成功结果后提取。
 local function lifecycle_status(controller)
     return controller:handle_command("status", {}, 1).value.lifecycle
 end

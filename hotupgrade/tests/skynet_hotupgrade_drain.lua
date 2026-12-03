@@ -25,12 +25,15 @@ local module_state =
     },
 }
 
+---@param item table 测试装备记录，读取 base_attack。
+---@return integer attack 当前装备的基础攻击力。
 function module_state.functions.load(item)
     return item.base_attack
 end
 
 --- 暂停指定测试操作，inspect 显示暂停点，release 命令唤醒同一业务协程。
 ---@param operation string worker 当前暂停的操作名；管理测试用它选择并释放对应等待点。
+---@return nil 无返回值；场景断言或文件操作失败会终止测试。
 local function wait_for_release(operation)
     -- waiting 是观察标签，waiter 才是等待中的协程；它们不属于 HotUpgrade 的生产状态。
     module_state.waiting = operation
@@ -43,6 +46,7 @@ end
 --- 通过公开热更入口创建并登记子 Service，保留 handle 供管理测试遍历创建树。
 ---@param config table 传给子 Service init 的配置；本函数用它设置后续创建深度和故障注入。
 ---@param unique? boolean 是否走本 Controller 的唯一 Service 创建入口
+---@return integer handle 已完成 init 的子 Service；创建与初始化会 yield。
 local function create_child(config, unique)
     local hotupgrade = module_state.hotupgrade -- 父测试 Service 保存的 HotUpgrade API，用它创建受管理子 Service。
     -- 通过逻辑唯一名创建或复用排空 Worker 的 Service handle。
@@ -55,6 +59,7 @@ end
 
 --- 按场景配置初始化及 Prepare 中的依赖创建，再登记当前排空测试 Service。
 ---@param config table init_depth 控制初始化创建链，prepare_depth 控制 Prepare 内创建链
+---@return FlyWowResult<nil> result 当前排空 Worker 的登记结果；等待、创建与登记可能 yield。
 local function initialize(config)
     -- config 被 before_upgrade 闭包保留；每个子实例收到递减的深度，父实例的配置不被改写。
     if config.wait_init then

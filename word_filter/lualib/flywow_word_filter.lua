@@ -8,7 +8,7 @@ local MAX_REPLACEMENT_BYTES     = 256
 local MAX_DICTIONARY_FILE_BYTES = 2097152
 local M = {}
 
----@alias flywow_word_filter_error
+---@alias FlyWowWordFilterError
 ---| '"invalid_options"' # 选项类型错误或存在未知字段
 ---| '"invalid_keyword"' # 词库不连续、词类型错误、空词或非法 UTF-8
 ---| '"invalid_text"' # 查询输入不是字符串
@@ -20,24 +20,24 @@ local M = {}
 ---| '"match_limit"' # 命中项数超过固定上限，未返回部分结果
 ---| '"internal_error"' # Native 遇到未识别异常
 
----@class flywow_word_filter_match
+---@class FlyWowWordFilterMatch
 ---@field keyword_id integer 宿主词库的 1-based 数组索引，重复词保留独立 ID
 ---@field offset integer 原文的 1-based byte 起点，可直接交给 string.sub
 ---@field length integer 原文字节跨度；compact 时包含中间被忽略的分隔符
 
----@class flywow_word_filter_config
+---@class FlyWowWordFilterConfig
 ---@field keywords? string[] 宿主提供的连续数组，创建时构建词库；空词库合法
 ---@field file? string UTF-8 外部词库路径；每行一个词，空行忽略；与 keywords 二选一
 ---@field compact? boolean 默认 false；true 时忽略固定类别分隔符，可能增加误报
 
----@class flywow_word_filter
+---@class FlyWowWordFilter
 ---@field private native_handle userdata 当前 Lua State 独占的 Native owner，GC 释放词库
 local Filter = {}
 Filter.__index = Filter
 
 --- 将 Native 查询或构建失败转换成 WordFilter 对外返回的错误码。
 ---@param native_error table Native 返回的诊断表；code 由 LuaBinding 或 WordFilter 写入。
----@return flywow_word_filter_error error_code 调用方可直接判断的错误码。
+---@return FlyWowWordFilterError error_code 调用方可直接判断的错误码。
 local function native_error_code(native_error)
     local code = native_error.code -- Native 的机器错误码，供 Lua API 调用者判断失败原因。
     if code == "INTERNAL_ERROR" then
@@ -50,9 +50,9 @@ end
 --- 统一做 ASCII 小写、全角 ASCII 折叠和开头 BOM 去除。
 --- 原词库在成功创建后可由宿主修改，不影响此对象；更新词库需创建新对象。
 --- 容量和编码错误返回 nil,error；Lua 分配错误仍遵循 Lua 自身异常语义。
----@param word_filter_config flywow_word_filter_config 宿主提供的词库来源；从 keywords 数组或 file 路径读取，并按 compact 选项构建 Native 词库。
----@return flywow_word_filter? 成功时返回持有只读词库的 Filter 对象。
----@return flywow_word_filter_error? 选项、词库、文件或容量不合法时返回稳定错误码。
+---@param word_filter_config FlyWowWordFilterConfig 宿主提供的词库来源；从 keywords 数组或 file 路径读取，并按 compact 选项构建 Native 词库。
+---@return FlyWowWordFilter? 成功时返回持有只读词库的 Filter 对象。
+---@return FlyWowWordFilterError? 选项、词库、文件或容量不合法时返回稳定错误码。
 function M.create_filter(word_filter_config)
     if type(word_filter_config) ~= "table" then
         return nil, "invalid_options"
@@ -120,8 +120,8 @@ end
 --- 返回全部命中，包括重叠项；按原文 byte 起点、词库 ID 排序，结果归调用者所有。
 --- 文本最多 65536 bytes、命中最多 4096 项；错误返回 nil,error，不返回部分结果。
 ---@param text string 原文，允许内嵌 NUL；不能包含非法 UTF-8
----@return flywow_word_filter_match[]? 成功时返回按原文 byte 起点和 keyword_id 排序的全部命中；未命中返回空数组。
----@return flywow_word_filter_error? 非法 UTF-8、输入过长或结果超限时返回稳定错误码。
+---@return FlyWowWordFilterMatch[]? 成功时返回按原文 byte 起点和 keyword_id 排序的全部命中；未命中返回空数组。
+---@return FlyWowWordFilterError? 非法 UTF-8、输入过长或结果超限时返回稳定错误码。
 function Filter:find(text)
     local matches, native_error = word_filter_native.find(self.native_handle, text)
     if not matches then
@@ -142,7 +142,7 @@ end
 --- 校验完整文本并统计有效命中，不构造或排序命中数组。
 ---@param text string 待检查的 UTF-8 原文；允许内嵌 NUL，长度和编码限制与 find 相同。
 ---@return boolean? 成功时 true 表示至少命中一项，false 是正常的未命中结果。
----@return flywow_word_filter_error? 输入或命中数量超限时返回稳定错误码，不能把 nil 当作未命中。
+---@return FlyWowWordFilterError? 输入或命中数量超限时返回稳定错误码，不能把 nil 当作未命中。
 function Filter:contains(text)
     -- Native 成功时返回布尔值，nil 才表示输入或查询失败。
     local matched, native_error = word_filter_native.contains(self.native_handle, text)
@@ -157,7 +157,7 @@ end
 ---@param text string 需要过滤的 UTF-8 原文；允许内嵌 NUL，长度和编码限制与 find 相同。
 ---@param replacement? string 每个合并命中区间写入的替换文本；缺省为星号，允许空串，最多 256 bytes。
 ---@return string? 成功时返回新字符串；原文不变。
----@return flywow_word_filter_error? 原文、替换文本或命中容量不合法时返回稳定错误码。
+---@return FlyWowWordFilterError? 原文、替换文本或命中容量不合法时返回稳定错误码。
 function Filter:replace(text, replacement)
     if replacement == nil then
         replacement = "*"
