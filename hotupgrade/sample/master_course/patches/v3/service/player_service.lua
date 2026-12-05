@@ -42,7 +42,11 @@ local function initialize_player()
     end
 
     -- 只有受控加载成功后才构造玩家私有状态，并把模块函数绑定到该状态表。
-    logic = hotupgrade.require("player_logic")
+    local loaded_player_logic = hotupgrade.require("player_logic") -- 受控加载结果；失败交给宿主启动或候选 Stage 处理。
+    if not loaded_player_logic.ok then
+        error(loaded_player_logic, 0)
+    end
+    logic = loaded_player_logic.value -- 成功后持有稳定模块表。
     state =
     {
         weapon = "霜剑", -- 当前玩家装备；player_logic.make_attack 会据此计算武器加成。

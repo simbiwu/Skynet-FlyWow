@@ -95,7 +95,9 @@ end
 ---@return integer player_handle 成功初始化并已登记的 PlayerService handle
 local function create_player(hot)
     -- HotUpgrade 受管理创建入口返回的 PlayerService handle。
-    local handle = hot.newservice("player_service")
+    local created = hot.newservice("player_service") -- 创建结果；失败时终止本次 Sample 场景。
+    assert(created.ok, created.message)
+    local handle = created.value
     expect(skynet.call(handle, "lua", "init"))
     return handle
 end

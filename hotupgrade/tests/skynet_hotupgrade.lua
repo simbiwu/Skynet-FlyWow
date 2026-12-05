@@ -1,3 +1,4 @@
+require "hotupgrade_test_result" -- 测试开始时加载结果断言工具，候选与替身执行时不额外触发 require。
 --- 真实多 State：Service handle/状态身份、组合恢复、queue 排空、部分成功与恢复门禁。
 -- 当前测试 Service 的 RPC、协程和等待接口。
 local skynet = require "skynet"
@@ -39,7 +40,7 @@ end
 ---@return integer handle 已创建并登记的 Worker；创建和初始化可能 yield，失败抛错。
 local function create_worker_service(worker_config)
     -- 新创建的 Worker Service handle，后续 init 会向 Controller 登记它。
-    local worker_handle = module_state.hotupgrade_api.newservice("skynet_hotupgrade_worker")
+    local worker_handle = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.newservice, "skynet_hotupgrade_worker")
     worker_config = worker_config or {}
     -- Worker 初始化和 register_service 的最终结果。
     local registration_result = skynet.call(worker_handle, "lua", "init", worker_config) -- worker 首次登记的 RPC 结果。
@@ -138,7 +139,7 @@ local function creation_lifecycle_tests()
     -- lifecycle.pending_service_count 统计创建尚未完成的实例；收到 newservice handle 后仍可能为 1。
     local hotupgrade_handle = create_controller() -- 真实 Skynet 中创建的 HotUpgrade Controller Service handle。
     -- 原生 kill 不经包装，退出通知必须释放尚未登记的创建记录。
-    local killed = module_state.hotupgrade_api.newservice("skynet_hotupgrade_worker")
+    local killed = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.newservice, "skynet_hotupgrade_worker")
     assert(lifecycle_status(hotupgrade_handle).pending_service_count == 1)
     skynet.kill(killed)
     for _ = 1, 1000 do
@@ -149,7 +150,7 @@ local function creation_lifecycle_tests()
     end
     assert(lifecycle_status(hotupgrade_handle).pending_service_count == 0)
     -- 已创建但尚未 register_service 的 Worker handle，用于验证创建屏障。
-    local pending = module_state.hotupgrade_api.newservice("skynet_hotupgrade_worker")
+    local pending = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.newservice, "skynet_hotupgrade_worker")
     assert(lifecycle_status(hotupgrade_handle).pending_service_count == 1)
     lifecycle_blocked(hotupgrade_handle)
     assert(not skynet.call(pending, "lua", "init", {init_failure = true}).ok)
@@ -162,12 +163,12 @@ local function creation_lifecycle_tests()
     assert(module_state.hotupgrade_api.cancel_service_creation(pending).ok)
     assert(lifecycle_status(hotupgrade_handle).pending_service_count == 0)
     assert(module_state.hotupgrade_api.cancel_service_creation(registered).code == "HU_SERVICE_ALREADY_REGISTERED")
-    pending = module_state.hotupgrade_api.newservice("skynet_hotupgrade_worker")
+    pending = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.newservice, "skynet_hotupgrade_worker")
     assert(module_state.hotupgrade_api.cancel_service_creation(pending).ok)
 
     -- Worker 的独立协程可在原生返回前发出登记，但不阻止 start 回调结束。
     -- 启用 auto 启动参数后在原生创建返回前自行登记的 Worker handle。
-    local early = module_state.hotupgrade_api.newservice("skynet_hotupgrade_worker", "auto", "original_tail")
+    local early = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.newservice, "skynet_hotupgrade_worker", "auto", "original_tail")
     assert(assert_original_state(early).service_handle == early and lifecycle_status(hotupgrade_handle).pending_service_count == 0)
     -- 并发启动按各自真实 Service handle 关联；一项登记不能解除另一项的待登记屏障。
     -- 并发创建中会先自行登记的 Worker handle。
@@ -176,11 +177,11 @@ local function creation_lifecycle_tests()
     -- 并发创建中等待外部 init 才登记的 Worker handle。
     local concurrent_late
     skynet.fork(function()
-        concurrent_early = module_state.hotupgrade_api.newservice("skynet_hotupgrade_worker",
+        concurrent_early = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.newservice, "skynet_hotupgrade_worker",
             "auto", "original_tail")
     end)
     skynet.fork(function()
-        concurrent_late = module_state.hotupgrade_api.newservice("skynet_hotupgrade_worker")
+        concurrent_late = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.newservice, "skynet_hotupgrade_worker")
     end)
     for _ = 1, 1000 do
         if concurrent_early and concurrent_late then
@@ -206,7 +207,7 @@ local function creation_lifecycle_tests()
         {name = "skynet_hotupgrade_worker", mode = "fail"},
     }) do
         -- 创建失败调用是否抛错及其错误文本；夹具覆盖入口缺失和启动失败。
-        local created, message = pcall(module_state.hotupgrade_api.newservice, fixture.name,
+        local created, message = pcall(package.loaded.hotupgrade_test_result.call, module_state.hotupgrade_api.newservice, fixture.name,
             fixture.mode)
         assert(not created and tostring(message):find("HU_SERVICE_CREATE_FAILED", 1, true))
         assert(lifecycle_status(hotupgrade_handle).pending_service_count == 0)
@@ -274,7 +275,7 @@ local function module_lifecycle_tests()
     -- 排空中启动的发布批次 ID；后续确认新增目标参与同一批。
     local id = begin_update_batch(hotupgrade_handle, "module") -- 本次集成发布的 batch_id，用于等待并查询终态。
     -- 门禁关闭前已被接纳创建、因此仍允许完成初始化的新 Worker handle。
-    local admitted_handle = module_state.hotupgrade_api.newservice("skynet_hotupgrade_worker")
+    local admitted_handle = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.newservice, "skynet_hotupgrade_worker")
     assert(skynet.call(admitted_handle, "lua", "init", {}).ok)
     assert(read_worker_state(admitted_handle).module_value == 1)
     assert(skynet.call(worker_service_handle, "lua", "declare", {}) == 2)
@@ -293,10 +294,10 @@ local function unique_lifecycle_tests()
     -- 本进程共享的 Controller handle，用于测试唯一 Service 生命周期。
     local hotupgrade_handle = create_controller() -- 真实 Skynet 中创建的 HotUpgrade Controller Service handle。
     -- 全局唯一重载是否被拒绝，以及拒绝时携带的 HU_GLOBAL_UNIQUESERVICE_UNSUPPORTED 错误。
-    local global_ok, global_error = pcall(module_state.hotupgrade_api.uniqueservice, true, "skynet_hotupgrade_unique_a")
+    local global_ok, global_error = pcall(package.loaded.hotupgrade_test_result.call, module_state.hotupgrade_api.uniqueservice, true, "skynet_hotupgrade_unique_a")
     assert(not global_ok and tostring(global_error):find("HU_GLOBAL_UNIQUESERVICE_UNSUPPORTED", 1, true))
     -- snaxd 特殊入口是否被拒绝，以及对应错误文本。
-    local special_ok, special_error = pcall(module_state.hotupgrade_api.uniqueservice, "snaxd", "fixture")
+    local special_ok, special_error = pcall(package.loaded.hotupgrade_test_result.call, module_state.hotupgrade_api.uniqueservice, "snaxd", "fixture")
     assert(not special_ok and tostring(special_error):find("HU_SPECIAL_SERVICE_UNSUPPORTED", 1, true))
     assert(lifecycle_status(hotupgrade_handle).pending_service_count == 0)
 
@@ -304,32 +305,32 @@ local function unique_lifecycle_tests()
     local first -- 第一台参与同批更新的 worker。
     local concurrent -- 同时执行的创建协程集合，用于验证同名唯一 Service 请求只启动一次。
     skynet.fork(function()
-        first = module_state.hotupgrade_api.uniqueservice("skynet_hotupgrade_unique_a",
+        first = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.uniqueservice, "skynet_hotupgrade_unique_a",
             "auto", "original_tail")
     end)
     skynet.fork(function()
-        concurrent = module_state.hotupgrade_api.uniqueservice("skynet_hotupgrade_unique_a",
+        concurrent = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.uniqueservice, "skynet_hotupgrade_unique_a",
             "auto", "original_tail")
     end)
     while not first or not concurrent do skynet.sleep(1) end
-    assert(concurrent == first and module_state.hotupgrade_api.uniqueservice("skynet_hotupgrade_unique_a") == first)
+    assert(concurrent == first and package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.uniqueservice, "skynet_hotupgrade_unique_a") == first)
     -- 另一个逻辑名创建的独立唯一 Service handle。
-    local second = module_state.hotupgrade_api.uniqueservice("skynet_hotupgrade_unique_b") -- 第二台参与同批更新的 worker，用于验证多目标部分失败处理。
+    local second = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.uniqueservice, "skynet_hotupgrade_unique_b") -- 第二台参与同批更新的 worker，用于验证多目标部分失败处理。
     assert(second ~= first)
     assert(module_state.hotupgrade_api.cancel_service_creation(second).ok)
     for _, mode in ipairs({"fail"}) do
         -- 故障启动参数下的唯一 Service 创建是否抛错。
-        local ok = pcall(module_state.hotupgrade_api.uniqueservice, "skynet_hotupgrade_unique_b", mode) -- 整个集成场景执行是否成功。
+        local ok = pcall(package.loaded.hotupgrade_test_result.call, module_state.hotupgrade_api.uniqueservice, "skynet_hotupgrade_unique_b", mode) -- 整个集成场景执行是否成功。
         assert(not ok and lifecycle_status(hotupgrade_handle).pending_service_count == 0)
     end
-    second = module_state.hotupgrade_api.uniqueservice("skynet_hotupgrade_unique_b")
+    second = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.uniqueservice, "skynet_hotupgrade_unique_b")
     -- 唯一 Service 场景发布的受理结果；排空和终态通过它的 batch_id 查询。
     local begun = skynet.call(hotupgrade_handle, "hotupgrade", "begin", {path = "module"})
     assert(begun.ok and lifecycle_status(hotupgrade_handle).phase == "WAITING_CREATIONS")
     -- 排空期间既有唯一名直接复用，新唯一名也可完成创建和登记，并进入本批。
-    assert(module_state.hotupgrade_api.uniqueservice("skynet_hotupgrade_unique_a") == first)
+    assert(package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.uniqueservice, "skynet_hotupgrade_unique_a") == first)
     -- 发布排空阶段中新创建并等待登记的唯一 Worker handle。
-    local admitted = module_state.hotupgrade_api.uniqueservice("skynet_hotupgrade_worker")
+    local admitted = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.uniqueservice, "skynet_hotupgrade_worker")
     assert(admitted ~= first and admitted ~= second)
     assert(lifecycle_status(hotupgrade_handle).pending_service_count == 2)
     assert(skynet.call(admitted, "lua", "init", {}).ok)
@@ -343,12 +344,12 @@ local function unique_lifecycle_tests()
     local replacement = first
     for _ = 1, 1000 do
         skynet.sleep(1)
-        replacement = module_state.hotupgrade_api.uniqueservice("skynet_hotupgrade_unique_a", "auto", "original_tail")
+        replacement = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.uniqueservice, "skynet_hotupgrade_unique_a", "auto", "original_tail")
         if replacement ~= first then break end
     end
     assert(replacement ~= first)
     assert(read_worker_state(replacement).module_value == 2)
-    assert(module_state.hotupgrade_api.uniqueservice("skynet_hotupgrade_unique_a") == replacement)
+    assert(package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.uniqueservice, "skynet_hotupgrade_unique_a") == replacement)
     print("HOTUPGRADE_SKYNET_UNIQUE_LIFECYCLE_OK")
 end
 
@@ -359,8 +360,8 @@ local function preload_contract_tests()
     skynet.setenv("preload", "./third_party/skynet-flywow/hotupgrade/tests/skynet_hotupgrade_preload.lua")
     local handles = -- 本场景创建的 worker handles，用于逐个核对状态和释放实例。
     {
-        module_state.hotupgrade_api.newservice("skynet_hotupgrade_worker"),
-        module_state.hotupgrade_api.uniqueservice("skynet_hotupgrade_unique_a"),
+        package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.newservice, "skynet_hotupgrade_worker"),
+        package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.uniqueservice, "skynet_hotupgrade_unique_a"),
         skynet.newservice("skynet_hotupgrade_worker"),
     }
     for index, worker_service_handle in ipairs(handles) do
@@ -400,7 +401,7 @@ local function drain_lifecycle_tests(group)
         error("排空测试等待超时: " .. field)
     end
 
-    local parent = hotupgrade.newservice("skynet_hotupgrade_drain") -- 创建子 worker 的父 Service handle。
+    local parent = package.loaded.hotupgrade_test_result.call(hotupgrade.newservice, "skynet_hotupgrade_drain") -- 创建子 worker 的父 Service handle。
     local completed_operation -- 子 Service 完成队列内操作后返回的记录。
     local peer -- 与 parent 并行创建的同批 Service handle。
     if group == "drain_creation" then
@@ -420,7 +421,7 @@ local function drain_lifecycle_tests(group)
             end)
             wait_field(parent, "waiting", group == "drain_queue" and "queue" or "module")
         elseif group == "drain_late_module" then
-            peer = hotupgrade.newservice("skynet_hotupgrade_drain")
+            peer = package.loaded.hotupgrade_test_result.call(hotupgrade.newservice, "skynet_hotupgrade_drain")
             assert(skynet.call(peer, "lua", "init", {}).ok)
             skynet.fork(function()
                 completed_operation = skynet.call(peer, "lua", "hold", {})
@@ -508,11 +509,11 @@ local function run_test_group()
         local config = require "hotupgrade_test_options" -- 传给目标 worker 的故障开关；指定 Prepare/Update 或恢复中的注入点。
         -- 此文件与线上 lualib/test_worker_logic.lua 生成同一个缓存别名，但没有目标登记它。
         local other_path = "lualib.test_worker_logic.lua"
-        local original_source = assert(native.read_file(config.root_path, "lualib/test_worker_logic.lua"))
+        local original_source = assert(package.loaded.hotupgrade_test_result.native(native.read_file, config.root_path, "lualib/test_worker_logic.lua"))
         local file_only = wait_for_batch_phase(controller,
             begin_update_batch(controller, "module_other_path"), "COMPLETED")
-        assert(file_only.target_service_count == 0 and type(native.read_file(config.root_path, other_path)) == "string")
-        assert(native.read_file(config.root_path, "lualib/test_worker_logic.lua") == original_source)
+        assert(file_only.target_service_count == 0 and type(package.loaded.hotupgrade_test_result.native(native.read_file, config.root_path, other_path)) == "string")
+        assert(package.loaded.hotupgrade_test_result.native(native.read_file, config.root_path, "lualib/test_worker_logic.lua") == original_source)
         assert(read_worker_state(worker).module_value == 1)
         local fresh_worker = create_worker_service() -- 文件单独部署后新启动的实例，应仍加载原路径的 V1。
         assert(read_worker_state(fresh_worker).module_value == 1)
@@ -525,9 +526,9 @@ local function run_test_group()
             assert(state.module_value == 2 and state.level == 51 and not state.paused)
             assert(read_worker_state(fresh_worker).module_value == 2)
             for _, file in ipairs({"lualib/test_worker_logic.lua", "config/headers.lua"}) do
-                assert(native.read_file(config.root_path, file) == native.read_file(config.patch_path, path .. "/" .. file))
+                assert(package.loaded.hotupgrade_test_result.native(native.read_file, config.root_path, file) == package.loaded.hotupgrade_test_result.native(native.read_file, config.patch_path, path .. "/" .. file))
             end
-            assert(native.read_file(config.root_path, "service/skynet_hotupgrade_worker.patch") == false)
+            assert(package.loaded.hotupgrade_test_result.native(native.read_file, config.root_path, "service/skynet_hotupgrade_worker.patch") == false)
         end
         assert(read_worker_state(create_worker_service()).module_value == 2)
     elseif group == "exit_module_load" then
@@ -583,11 +584,11 @@ local function run_test_group()
         controller = create_controller()
         local native = require "flywow_hotupgrade_native" -- 真实 HotUpgrade Native 扩展，用于验证部署前后正式文件内容。
         local root = require("hotupgrade_test_options").root_path -- 宿主正式文件根目录；读取和恢复断言使用相同根路径。
-        assert(native.read_file(root, "service/new_service.lua") == false)
+        assert(package.loaded.hotupgrade_test_result.native(native.read_file, root, "service/new_service.lua") == false)
         local record = wait_for_batch_phase(controller, begin_update_batch(controller, "service_file"), "COMPLETED") -- 等待到的本批终态记录。
         assert(record.target_service_count == 0)
-        assert(assert(load(assert(native.read_file(root, "service/new_service.lua"))))().version == 2)
-        assert(native.read_file(root, "service/skynet_hotupgrade_worker.patch") == false)
+        assert(assert(load(assert(package.loaded.hotupgrade_test_result.native(native.read_file, root, "service/new_service.lua"))))().version == 2)
+        assert(package.loaded.hotupgrade_test_result.native(native.read_file, root, "service/skynet_hotupgrade_worker.patch") == false)
         local only_files = wait_for_batch_phase(controller, begin_update_batch(controller, "unmatched_module"), "COMPLETED") -- 没有匹配到模块/Service 目标的正式文件部署批次结果。
         assert(only_files.target_service_count == 0)
         assert(read_worker_state(create_worker_service()).module_value == 2)
@@ -597,15 +598,15 @@ local function run_test_group()
         worker_service_handle = create_worker_service()
         local native = require "flywow_hotupgrade_native" -- 真实 HotUpgrade Native 扩展，用于验证部署前后正式文件内容。
         local root = require("hotupgrade_test_options").root_path -- 宿主正式文件根目录；读取和恢复断言使用相同根路径。
-        local old = assert(native.read_file(root, "lualib/test_worker_logic.lua")) -- 部署前的正式文件源码快照，恢复后与其比对。
+        local old = assert(package.loaded.hotupgrade_test_result.native(native.read_file, root, "lualib/test_worker_logic.lua")) -- 部署前的正式文件源码快照，恢复后与其比对。
         assert_original_state(worker_service_handle)
         assert(assert(load(old))("test_worker_logic", root .. "/lualib/test_worker_logic.lua").value() == 1)
-        assert(native.read_file(root, "lualib/new/dependency.lua") == false)
+        assert(package.loaded.hotupgrade_test_result.native(native.read_file, root, "lualib/new/dependency.lua") == false)
         wait_for_batch_phase(controller, begin_update_batch(controller, "deployment"), "COMPLETED")
         assert(read_worker_state(worker_service_handle).module_value == 2 and read_worker_state(worker_service_handle).equip == "剑")
         assert(read_worker_state(create_worker_service()).module_value == 2)
         assert(require("new.dependency").version == 2)
-        assert(native.read_file(root, "service/skynet_hotupgrade_worker.patch") == false)
+        assert(package.loaded.hotupgrade_test_result.native(native.read_file, root, "service/skynet_hotupgrade_worker.patch") == false)
 
         -- 走真实发布入口，验证原有数量与字节阈值以上的发布包可全部部署。
         for _, patch_dir in ipairs({"count_unlimited", "file_unlimited", "total_unlimited"}) do
@@ -618,7 +619,7 @@ local function run_test_group()
         worker_service_handle = create_worker_service()
         local native = require "flywow_hotupgrade_native" -- 真实 HotUpgrade Native 扩展，用于验证部署前后正式文件内容。
         local root = require("hotupgrade_test_options").root_path -- 宿主正式文件根目录；读取和恢复断言使用相同根路径。
-        local old = assert(native.read_file(root, "lualib/test_worker_logic.lua")) -- 部署前的正式文件源码快照，恢复后与其比对。
+        local old = assert(package.loaded.hotupgrade_test_result.native(native.read_file, root, "lualib/test_worker_logic.lua")) -- 部署前的正式文件源码快照，恢复后与其比对。
         skynet.fork(function() assert(skynet.call(worker_service_handle, "lua", "hold", {ticks = 20}).ok) end)
         while skynet.call(worker_service_handle, "lua", "holding", {}) == false do skynet.sleep(1) end
         local id = begin_update_batch(controller, "deploy_failure") -- 本次集成发布的 batch_id，用于等待并查询终态。
@@ -629,8 +630,8 @@ local function run_test_group()
         assert(record.error.code == "HU_INVALID_PATH"
             and record.target_service_count == 1 and record.failed_service_count == 1 and lifecycle_status(controller).phase == "IDLE")
         assert_original_state(worker_service_handle)
-        assert(native.read_file(root, "lualib/test_worker_logic.lua") == old)
-        assert(native.read_file(root, "lualib/a_added.lua") == false)
+        assert(package.loaded.hotupgrade_test_result.native(native.read_file, root, "lualib/test_worker_logic.lua") == old)
+        assert(package.loaded.hotupgrade_test_result.native(native.read_file, root, "lualib/a_added.lua") == false)
         assert(os.execute("rmdir " .. root .. "/service/z_blocked.lua"))
         print("HOTUPGRADE_SKYNET_DEPLOY_FAILURE_OK")
     elseif group == "lifecycle" then
@@ -665,11 +666,11 @@ local function run_test_group()
         local before = assert_original_state(worker_service_handle) -- HotUpgrade 初始化前进程 MONITOR 的原值，用于确认不会覆盖宿主监视器。
         local native = require "flywow_hotupgrade_native" -- 真实 HotUpgrade Native 扩展，用于验证部署前后正式文件内容。
         local root = require("hotupgrade_test_options").root_path -- 宿主正式文件根目录；读取和恢复断言使用相同根路径。
-        local old_source = assert(native.read_file(root, "lualib/test_worker_logic.lua")) -- 部署前 worker 逻辑文件的完整源码，用于失败恢复断言。
+        local old_source = assert(package.loaded.hotupgrade_test_result.native(native.read_file, root, "lualib/test_worker_logic.lua")) -- 部署前 worker 逻辑文件的完整源码，用于失败恢复断言。
         local idle = lifecycle_status(controller) -- 开始故障注入前的生命周期视图，确保没有遗留的在途创建或加载。
         assert(idle.phase == "IDLE" and idle.active_batch_id == nil)
         assert(assert_original_state(worker_service_handle).marker_token == before.marker_token)
-        assert(native.read_file(root, "lualib/test_worker_logic.lua") == old_source)
+        assert(package.loaded.hotupgrade_test_result.native(native.read_file, root, "lualib/test_worker_logic.lua") == old_source)
 
         local fixtures = { -- 文件部署失败场景的输入集合，每项指定注入位置与预期错误码。
             {path = "../module", code = "HU_INVALID_PATH"},
@@ -687,7 +688,7 @@ local function run_test_group()
             assert(status.ok and status.value.record.phase == "ABORTED")
             assert(status.value.record.error.code == fixture.code)
             assert(assert_original_state(worker_service_handle).marker_token == before.marker_token)
-            assert(native.read_file(root, "lualib/test_worker_logic.lua") == old_source)
+            assert(package.loaded.hotupgrade_test_result.native(native.read_file, root, "lualib/test_worker_logic.lua") == old_source)
             assert(status.value.lifecycle.phase == "IDLE")
         end
         assert(skynet.call(controller, "hotupgrade", "unknown_command", {path = "module"}).code == "HU_UNKNOWN_COMMAND")
@@ -719,7 +720,7 @@ local function run_test_group()
         print("HOTUPGRADE_SKYNET_IDENTITY_STATE_QUEUE_OK")
     elseif group == "registration_missing" then
         controller = create_controller()
-        worker_service_handle = module_state.hotupgrade_api.newservice("skynet_hotupgrade_worker")
+        worker_service_handle = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.newservice, "skynet_hotupgrade_worker")
         local registration_result = skynet.call(worker_service_handle, "lua", "init", {before_missing = true}) -- worker 首次登记的 RPC 结果。
         assert(not registration_result.ok and registration_result.code == "HU_INVALID_OPTIONS")
         assert(module_state.hotupgrade_api.cancel_service_creation(worker_service_handle).ok)
@@ -781,10 +782,10 @@ local function run_test_group()
         local patch_dir = group == "bad_functions" and "bad_functions" or "stage_failure" -- 当前候选包目录，按场景选择无效函数或 Stage 失败输入。
         local native = require "flywow_hotupgrade_native" -- 真实 HotUpgrade Native 扩展，用于验证部署前后正式文件内容。
         local root = require("hotupgrade_test_options").root_path -- 宿主正式文件根目录；读取和恢复断言使用相同根路径。
-        local old_source = assert(native.read_file(root, "lualib/test_worker_logic.lua")) -- 部署前 worker 逻辑文件的完整源码，用于失败恢复断言。
+        local old_source = assert(package.loaded.hotupgrade_test_result.native(native.read_file, root, "lualib/test_worker_logic.lua")) -- 部署前 worker 逻辑文件的完整源码，用于失败恢复断言。
         wait_for_batch_phase(controller, begin_update_batch(controller, patch_dir), "ABORTED")
         assert_original_state(worker_service_handle)
-        assert(native.read_file(root, "lualib/test_worker_logic.lua") == old_source)
+        assert(package.loaded.hotupgrade_test_result.native(native.read_file, root, "lualib/test_worker_logic.lua") == old_source)
         print(group == "bad_functions" and "HOTUPGRADE_SKYNET_BAD_FUNCTIONS_OK" or "HOTUPGRADE_SKYNET_STAGE_FAILURE_OK")
     elseif group == "activation_after_failure" or group == "activation_custom_failure"
         or group == "activation_custom_success" or group == "activation_custom_success_failure" then
@@ -826,7 +827,7 @@ local function run_test_group()
         assert_original_state(first)
         assert_original_state(second)
         assert(lifecycle_status(controller).phase == "IDLE")
-        local new_handle = module_state.hotupgrade_api.newservice("skynet_hotupgrade_worker") -- 本批期间新创建并登记的 Service handle。
+        local new_handle = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade_api.newservice, "skynet_hotupgrade_worker") -- 本批期间新创建并登记的 Service handle。
         assert(module_state.hotupgrade_api.cancel_service_creation(new_handle).ok)
         print("HOTUPGRADE_SKYNET_PARTIAL_OK")
     elseif group == "new_modules" then
@@ -861,7 +862,7 @@ local function run_test_group()
         assert(failed.error.code == "HU_MODULE_STAGE_FAILED")
         assert(failed.error.details.cause_code == "HU_NEW_MODULE_NOT_DECLARED")
         assert_original_state(worker_service_handle)
-        assert(native.read_file(root, "lualib/hotupgrade_new_rules.lua") == false)
+        assert(package.loaded.hotupgrade_test_result.native(native.read_file, root, "lualib/hotupgrade_new_rules.lua") == false)
         assert(lifecycle_status(controller).pending_module_count == 0)
         local next_batch = wait_for_batch_phase(controller, begin_update_batch(controller, "new_modules"), "COMPLETED") -- 以上一批结束时现场为基准的新一批热更结果。
         assert(next_batch.succeeded_service_count == 1 and read_worker_state(worker_service_handle).module_value == 42)
@@ -884,7 +885,7 @@ local function run_test_group()
         local failed = wait_for_batch_phase(controller, begin_update_batch(controller, "new_modules_failure"), "ABORTED") -- 新增模块失败批次的终态记录。
         assert(failed.error.code == "HU_MODULE_STAGE_FAILED")
         assert_original_state(worker_service_handle)
-        local remaining_rules = native.read_file(root, "lualib/hotupgrade_new_rules.lua") -- 失败后正式目录中保留的新增模块文件内容。
+        local remaining_rules = package.loaded.hotupgrade_test_result.native(native.read_file, root, "lualib/hotupgrade_new_rules.lua") -- 失败后正式目录中保留的新增模块文件内容。
         assert(remaining_rules == false, "failed batch left new module file: " .. tostring(remaining_rules))
         assert(lifecycle_status(controller).pending_module_count == 0)
         local next_batch = wait_for_batch_phase(controller, begin_update_batch(controller, "new_modules_followup"), "COMPLETED") -- 以上一批结束时现场为基准的新一批热更结果。

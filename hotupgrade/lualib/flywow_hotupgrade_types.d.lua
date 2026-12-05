@@ -3,7 +3,7 @@
 --- Controller、Service 热更入口和模块更新逻辑共同使用的数据合同。
 
 ---@class FlyWowHotUpgradeTargetMetadata
----@field module_paths string[] 当前 State 已声明模块的宿主相对文件路径数组
+---@field module_paths table<string, boolean> 当前 State 已声明模块的宿主相对文件路径集合；值固定为 true
 ---@field has_service_update boolean 是否在本 State 提供私有状态及函数更新入口
 
 ---@class FlyWowHotUpgradeModulePatch

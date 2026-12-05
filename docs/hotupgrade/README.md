@@ -29,9 +29,9 @@ end)
 - lua_path：./third_party/skynet-flywow/common/lualib/?.lua；./third_party/skynet-flywow/hotupgrade/lualib/?.lua
 - lua_cpath：./third_party/skynet-flywow/build/native/?.so
 
-公开入口是 hotupgrade/lualib/flywow_hotupgrade.lua；控制 Service 入口是 hotupgrade/service/flywow_hotupgrade_service.lua。Controller 加载 flywow_hotupgrade_native 时，Lua 从 Native 搜索路径定位统一构建入口产出的 build/native/flywow_hotupgrade_native.so。宿主先在 composition root 初始化 Controller 并确认成功，再创建受管理业务 Service。业务 Service 可先在文件顶部 require 公开入口，并在 register_service() 前调用 hotupgrade.require() 声明初始模块；此时 Service 尚未登记，不会获取 Controller handle 或执行 Controller RPC。Service 登记后首次加载未声明模块时，hotupgrade.require() 会向 Controller 申请许可并在加载后登记；等待首次登记结果、Controller 响应或同一 State 的同模块首次加载也可能 yield。调用会在等待完成后返回模块表；缓存命中且已声明的模块通常直接返回。Controller handle 仅在首次实际需要 RPC 时通过原生 skynet.uniqueservice() 获取并缓存。register_service() 会发送登记 RPC，必须在可 yield 的 Skynet 协程内调用。管理 State 无需登记为业务目标。
+公开入口是 hotupgrade/lualib/flywow_hotupgrade.lua；控制 Service 入口是 hotupgrade/service/flywow_hotupgrade_service.lua。Controller 加载 flywow_hotupgrade_native 时，Lua 从 Native 搜索路径定位统一构建入口产出的 build/native/flywow_hotupgrade_native.so。宿主先在 composition root 初始化 Controller 并确认成功，再创建受管理业务 Service。业务 Service 可先在文件顶部 require 公开入口，并在 register_service() 前调用 hotupgrade.require() 声明初始模块；此时 Service 尚未登记，不会获取 Controller handle 或执行 Controller RPC。Service 登记后首次加载未声明模块时，hotupgrade.require() 会向 Controller 申请许可并在加载后登记；等待首次登记结果、Controller 响应或同一 State 的同模块首次加载也可能 yield。调用会在等待完成后返回模块表；缓存命中且已声明，并确认来源、原名与别名缓存及 preload 无冲突时，直接返回，不建立首次加载事务。Controller handle 仅在首次实际需要 RPC 时通过原生 skynet.uniqueservice() 获取并缓存。register_service() 会发送登记 RPC，必须在可 yield 的 Skynet 协程内调用。管理 State 无需登记为业务目标。
 
-HotUpgrade 内部可失败操作统一返回公共 FlyWowResult<T>：成功载荷放在 value，失败使用稳定 code 和诊断 message；模块专属诊断放在 details。Controller 将单例状态与需经 self 调用的方法保存在模块表 M，文件私有的局部辅助函数保持 local function；FlyWowHotUpgradeController LuaDoc 类型绑定 M 并声明这些成员，供 Lua Language Server 等 IDE 推断 helper 参数上的方法调用，不改变运行时 API。例如，begin 成功后从 result.value.batch_id 读取批次 ID，status 成功后从 result.value.record 读取批次记录。hotupgrade.require()、newservice() 和 uniqueservice() 是面向 Lua/Skynet 的原生接口适配入口，保留被封装接口的成功返回形状、多返回值和失败抛错行为；这些调用可能 yield 或抛错，调用方按原生接口习惯在调用边界使用 pcall。框架内部捕获 pcall 后会转换为所属函数的结果合同，不把 pcall 的布尔值和附加返回值泄漏成内部错误协议。普通模块的 snapshot_state 返回 FlyWowResult<any>，restore_state 返回 FlyWowResult<nil>；模块 import_state 必须返回 FlyWowResult<nil>。Service Patch 自定义 snapshot/restore 也分别返回 FlyWowResult<any>/FlyWowResult<nil>。before_upgrade 与 after_upgrade 是业务决策钩子，固定返回 boolean，只有 true 表示通过，false 是业务拒绝；回调异常由框架边界捕获并转换为所属阶段结果。
+HotUpgrade 内部可失败操作统一返回公共 FlyWowResult<T>：成功载荷放在 value，失败使用稳定 code 和诊断 message；模块专属诊断放在 details。Controller 将单例状态与需经 self 调用的方法保存在模块表 M，文件私有的局部辅助函数保持 local function；FlyWowHotUpgradeController LuaDoc 类型绑定 M 并声明这些成员，供 Lua Language Server 等 IDE 推断 helper 参数上的方法调用，不改变运行时 API。例如，begin 成功后从 result.value.batch_id 读取批次 ID，status 成功后从 result.value.record 读取批次记录。hotupgrade.require() 返回 FlyWowResult<table>，newservice() 和 uniqueservice() 返回 FlyWowResult<integer>；调用可能 yield，正常失败读取 code、message 和 details，原生 RPC 异常转换为 HU_RPC_FAILED。框架内部捕获 pcall 后会转换为所属函数的结果合同，不把 pcall 的布尔值和附加返回值泄漏成内部错误协议。普通模块的 snapshot_state 返回 FlyWowResult<any>，restore_state 返回 FlyWowResult<nil>；模块 import_state 必须返回 FlyWowResult<nil>。Service Patch 自定义 snapshot/restore 也分别返回 FlyWowResult<any>/FlyWowResult<nil>。before_upgrade 与 after_upgrade 是业务决策钩子，固定返回 boolean，只有 true 表示通过，false 是业务拒绝；回调异常由框架边界捕获并转换为所属阶段结果。
 
 patch_path 必须存在且可读取。root_path 是已存在的宿主项目根目录，service_path 是它下面已存在的相对 Service 目录；拒绝绝对路径、空路径段、.、..、反斜杠和符号链接目录。目录允许多级，例如 service/battle。
 
@@ -44,7 +44,11 @@ init 失败可修正后重试，成功后重复 init 返回 HU_ALREADY_INITIALIZ
 纳入 HotUpgrade 管理的 Service 必须由创建者使用受管理入口启动；Controller 自身和非受管理 Service 继续使用原生入口。宿主可通过原生 uniqueservice 获取相同 handle，用于 begin/status 等管理命令；业务 Service 的 HotUpgrade API 不再接收 handle：
 
 ```lua
-local service_handle = hotupgrade.newservice("player_service", "原有启动参数") -- 由 HotUpgrade 创建并返回的业务 Service handle。
+local service_handle_result = hotupgrade.newservice("player_service", "原有启动参数") -- 受控操作的统一结果；失败时停止本段初始化或候选构建。
+if not service_handle_result.ok then
+    error(service_handle_result, 0)
+end
+local service_handle = service_handle_result.value
 -- newservice 仅转交原生启动参数，返回后不额外等待业务 init 或 register_service。
 local called, initialized = pcall(skynet.call, service_handle, "lua", "init", player_config)
 if not called or type(initialized) ~= "table" or not initialized.ok then
@@ -55,7 +59,7 @@ if not called or type(initialized) ~= "table" or not initialized.ok then
 end
 ```
 
-hotupgrade.newservice 会 yield，成功返回原生 handle，失败抛出含 HU_SERVICE_CREATE_FAILED（或入口拒绝码）的异常。原生创建失败自动释放记录；创建成功后的业务 init 由调用方负责。业务 init 应在所有可能失败的初始化工作完成后，最后调用 register_service，并把登记结果作为 init 的结果；成功后再宣布 READY。业务初始化在登记前失败时，原创建者必须显式调用 cancel_service_creation，不能仅丢弃 handle。取消返回统一结果，非创建者返回 HU_UNAUTHORIZED，未知/已取消的 handle 返回 HU_CREATION_MISSING，已登记 Service 返回 HU_SERVICE_ALREADY_REGISTERED 且不会被终止。若登记 RPC 结果不明或登记后又失败，取消可能被拒绝，须由宿主核对真实登记状态并处理受控终止/重启，不能把它当成仍未登记。
+hotupgrade.newservice 会 yield，成功载荷为原生 handle，失败返回 HU_SERVICE_CREATE_FAILED、入口拒绝码或 HU_RPC_FAILED。原生创建失败自动释放记录；创建成功后的业务 init 由调用方负责。业务 init 应在所有可能失败的初始化工作完成后，最后调用 register_service，并把登记结果作为 init 的结果；成功后再宣布 READY。业务初始化在登记前失败时，原创建者必须显式调用 cancel_service_creation，不能仅丢弃 handle。取消返回统一结果，非创建者返回 HU_UNAUTHORIZED，未知/已取消的 handle 返回 HU_CREATION_MISSING，已登记 Service 返回 HU_SERVICE_ALREADY_REGISTERED 且不会被终止。若登记 RPC 结果不明或登记后又失败，取消可能被拒绝，须由宿主核对真实登记状态并处理受控终止/重启，不能把它当成仍未登记。
 
 Controller 在调用原生 skynet.newservice(service_name, ...) 前增加原生创建在途计数，原样转发目标名称和全部启动参数。原生调用返回后退出计数，成功拿到仍存活的真实 handle 时建立待登记记录并返回调用方。目标由原生 loader 在自己的 Lua State 中启动；SERVICE_NAME、SERVICE_PATH、preload 和参数语义均由 Skynet 原生处理，Controller 不改写启动环境或重新执行 loader。
 
@@ -66,14 +70,22 @@ register_service 只发送原有元数据，Controller 仅按消息头真实 sou
 ### 受管理本地唯一服务
 
 ```lua
-local service_handle = hotupgrade.uniqueservice("player", zone_id) -- 由 HotUpgrade 创建并返回的业务 Service handle。
--- 明确拒绝：抛出含 HU_GLOBAL_UNIQUESERVICE_UNSUPPORTED 的异常，不启动 Service。
-local global_service_handle = hotupgrade.uniqueservice(true, "player", zone_id)
+local service_handle_result = hotupgrade.uniqueservice("player", zone_id) -- 受控操作的统一结果；失败时停止本段初始化或候选构建。
+if not service_handle_result.ok then
+    error(service_handle_result, 0)
+end
+local service_handle = service_handle_result.value
+-- 全局唯一形式返回 HU_GLOBAL_UNIQUESERVICE_UNSUPPORTED，不启动 Service。
+local global_service_handle_result = hotupgrade.uniqueservice(true, "player", zone_id) -- 受控操作的统一结果；失败时停止本段初始化或候选构建。
+if not global_service_handle_result.ok then
+    error(global_service_handle_result, 0)
+end
+local global_service_handle = global_service_handle_result.value
 ```
 
 唯一键是本 Controller 内的原始逻辑 Service 名称。首次创建先通过当前接纳门禁，再建立该名称的在途预留并复用受管理 newservice 流程；同名并发请求等待同一创建结果，原生创建返回后一起取得相同 handle。只有首次请求的启动参数生效，后续重复请求的参数不改变实例。不同名称可启动不同 Service；已有 handle 即使在发布期间也直接返回。排空和 Prepare 期间，新逻辑键可正常创建；进入 Update 后，新逻辑键等待发布结束，本批结束后按当时现场继续处理。等待门禁恢复后重查唯一名，避免并发请求各自创建。
 
-该映射仅属于一个 Controller，不与原生 uniqueservice 的名称空间互通，不承诺跨 Controller、跨进程或跨节点唯一。全局 true 重载始终在实际启动前拒绝。snaxd 不满足受管理 Service 自行调用 register_service 的登记合同，入口返回 HU_SPECIAL_SERVICE_UNSUPPORTED，不增加 Snax 专用初始化流程；newservice 同样拒绝 snaxd。
+该映射仅属于一个 Controller，不与原生 uniqueservice 的名称空间互通，不承诺跨 Controller、跨进程或跨节点唯一。全局 true 重载始终在实际启动前返回失败结果。snaxd 不满足受管理 Service 自行调用 register_service 的登记合同，入口返回 HU_SPECIAL_SERVICE_UNSUPPORTED，不增加 Snax 专用初始化流程；newservice 同样拒绝 snaxd。
 
 首次创建失败时释放创建记录和唯一名预留，唤醒同一次创建的等待者返回错误，后续请求可重试。原创建者合法取消尚未登记的 Service 时，在原生终止成功后释放该唯一名。成功登记后不能取消创建。Controller 使用 Skynet 原生 MONITOR 清理退出 Service 的登记和本地唯一映射；同名 hotupgrade.uniqueservice() 后续调用会重新创建实例。MONITOR 是进程级单例；若初始化时已被占用，Controller 返回 HU_MONITOR_OCCUPIED，不覆盖现有监视器。FlyWow 仅使用现有 Skynet 接口，不修改 Skynet 框架源码。
 
@@ -83,7 +95,11 @@ local global_service_handle = hotupgrade.uniqueservice(true, "player", zone_id)
 skynet.start(function()
 local hotupgrade = require "flywow_hotupgrade" -- 宿主管理端使用的公开 API；newservice 和管理消息都从这里进入。
 local business_queue = require "skynet.queue"() -- 本 Service 串行化业务请求的队列，Prepare 安全点也进入同一队列。
-local logic = hotupgrade.require("player_logic") -- 通过受控入口声明并加载的业务模块表。
+local logic_result = hotupgrade.require("player_logic") -- 受控操作的统一结果；失败时停止本段初始化或候选构建。
+if not logic_result.ok then
+    error(logic_result, 0)
+end
+local logic = logic_result.value
 local state = {equip = "刀", level = 50, schema_version = 1} -- 由 Service 自己持有、可由 service_update 迁移的私有状态根表。
 local M = {} -- 对业务函数表的引用，Service Patch 按已登记函数名替换其字段。
 
@@ -109,7 +125,7 @@ assert(registered.ok, registered.message)
 end)
 ```
 
-Controller 使用 newservice()/uniqueservice() 创建记录中的 service_name 匹配 service_path 下的一次性 .patch。service_path 为 service 时，service/player_service.patch 对应 player_service，service/battle/worker.patch 对应 battle/worker；嵌套目录以斜杠保留为 Skynet Service 名称，因为 loader 会将该名称原样替换进 LUA_SERVICE 路径模板；因此 battle/worker 对应嵌套文件，battle.worker 则对应名为 battle.worker 的平铺文件。登记请求不重复携带 Service 名称。service_update 可省略，此时该 Service 只参与普通模块更新。Controller 使用注册消息真实 source 作为目标 handle；私有状态、函数和回调留在业务 State，不经消息传给 Controller。登记成功前宿主不得宣布 Service READY；登记 RPC 失败可能有不确定结果，应终止该次启动，由宿主管理，而不是继续接收业务。
+Controller 使用 newservice()/uniqueservice() 创建记录中的 service_name 匹配 service_path 下的一次性 .patch。service_path 为 service 时，service/player_service.patch 对应 player_service，service/battle/worker.patch 对应 battle/worker；嵌套目录以斜杠保留为 Skynet Service 名称，因为 loader 会将该名称原样替换进 LUA_SERVICE 路径模板；因此 battle/worker 对应嵌套文件，battle.worker 则对应名为 battle.worker 的平铺文件。登记请求不重复携带 Service 名称，module_paths 直接携带以宿主相对路径为键、true 为值的集合。service_update 可省略，此时该 Service 只参与普通模块更新。Controller 使用注册消息真实 source 作为目标 handle；私有状态、函数和回调留在业务 State，不经消息传给 Controller。登记成功前宿主不得宣布 Service READY；登记 RPC 失败可能有不确定结果，应终止该次启动，由宿主管理，而不是继续接收业务。
 
 hotupgrade.require(name) 仍用宿主原有 name 加载模块，通过 package.searchpath(name, package.path) 定位 Lua 文件，再复用 Native resolve 得到规范化路径。Controller 以该文件相对 root_path 的真实路径登记及匹配发布包。例如 hotupgrade.require("battle.state_sync.runtime") 加载 lualib/battle/state_sync/runtime.lua，登记该相对路径。本地 package.loaded 别名由该路径去掉 .lua 并把 / 换成点，得到 lualib.battle.state_sync.runtime。?/init.lua 也按实际文件登记，例如 lualib/battle/init.lua 对应的本地别名是 lualib.battle.init。
 
@@ -205,7 +221,11 @@ Service Patch 返回表中的 `new_modules` 是普通 require 名称数组。框
 保留模块根表身份，只保证通过该表重新读取字段能看到已安装版本。已经缓存的旧函数和旧嵌套对象继续保留原引用，这是允许的 Lua 行为；框架不会扫描业务变量、定时器或回调并替换其中的函数。
 
 ```lua
-local logic = hotupgrade.require("player_logic") -- 通过受控入口声明并加载的业务模块表。
+local logic_result = hotupgrade.require("player_logic") -- 受控操作的统一结果；失败时停止本段初始化或候选构建。
+if not logic_result.ok then
+    error(logic_result, 0)
+end
+local logic = logic_result.value
 local saved_attack = logic.attack -- 更新前保存的函数。
 -- 完成热更后：
 logic.attack(player)              -- 从稳定根表读取新版 attack。
@@ -390,3 +410,10 @@ bash hotupgrade/scripts/run_hotupgrade_tests.sh ../skynet
 控制 Service 初始化时通过原生 `MONITOR` 接收 `skynet.exit()` / `skynet.kill()` 退出通知，清理登记、唯一实例与在途许可。`MONITOR` 是进程级单例，已被占用时初始化返回 `HU_MONITOR_OCCUPIED`，不会覆盖宿主监视器。发布期间退出的目标保留在批次结果内；Prepare/Update 失败恢复其余存活目标，发布决定后的退出报告收尾失败，结束本批后继续接纳后续发布。
 
 退出专项验证包含 Prepare、Update、Finish 中的原生 `exit` / `kill`、持有模块许可时被 kill、唯一 Service 退出后重建，以及 MONITOR 已占用时拒绝初始化且保留原监视器。退出通知清理 Controller 记录后调用 Skynet 原生 `term(handle)`，解除控制 State 对退出目标的挂起 RPC。Controller 不等待或补偿退出通知与 RPC 错误的到达次序；按处理时已知结果继续推进，失败则进入现有失败与恢复流程，错误只作本批诊断，不形成后续批次门禁。
+
+
+### 本次统一返回迁移
+
+四个 Native 入口均返回一个 FlyWowResult：resolve 的成功载荷是路径，list_lua 是路径数组，replace_file 是 true；read_file 是源码字符串或 false（文件不存在）。失败统一读取 code/message，不再接收 nil,error。Controller 内部登记的 module_paths 是路径集合，发送端和接收端须一起更新并重启进程。
+
+公开创建、require 和 Native 返回形式属于不兼容变更；宿主先判断 ok 再取 value。候选代码需要中止构建时用 error(result, 0) 抛出完整失败；框架保留 details.cause，不解析 message 中的机器码。真实 Lua/Skynet 原生接口本身的合同不变。

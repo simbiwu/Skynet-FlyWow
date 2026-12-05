@@ -360,6 +360,10 @@ scenarios['matching'] = function()
     end
     assert(c:handle_command("register", {module_paths = {}, has_service_update = false}, 10).code == "HU_DUPLICATE_SERVICE")
     assert(c:handle_command("register", {module_paths = {}, has_service_update = 1}, 30).code == "HU_INVALID_OPTIONS")
+    -- 登记集合只接受非空文件路径与 true；非法集合不能进入目标元数据。
+    assert(c:handle_command("register", {module_paths = {["lualib/a.lua"] = false}, has_service_update = false}, 30).code == "HU_INVALID_OPTIONS")
+    assert(c:handle_command("register", {module_paths = {[""] = true}, has_service_update = false}, 30).code == "HU_INVALID_OPTIONS")
+
     assert(register_module(c, "lualib/extra.lua", 10).ok)
     assert(not register_module(c, "lualib/extra.lua", 30).ok)
     -- 未登记模块只部署，目标清单仍只包含登记了同一路径的两个 Service。
@@ -524,7 +528,7 @@ scenarios['paths'] = function()
     local paths = initialize_controller() -- 以特殊 service_path 初始化的 Controller，用于验证路径映射。
     assert(managed_register(paths,
     {
-        module_paths       = {"config/settings.lua", "lualib/battle/state_sync/runtime.lua", "lualib/packages/demo/init.lua"}, -- 分别覆盖配置、嵌套模块和 init.lua 路径。
+        module_paths       = {["config/settings.lua"] = true, ["lualib/battle/state_sync/runtime.lua"] = true, ["lualib/packages/demo/init.lua"] = true}, -- 分别覆盖配置、嵌套模块和 init.lua 路径。
         has_service_update = true, -- 允许同一目标接收嵌套 Service 入口的 Patch。
     }, 50, "battle/worker").ok)
     -- 从真实 Update 请求检查文件路径与缓存别名，并确认文件回滚内容没有随请求发送。
@@ -917,7 +921,7 @@ scenarios['resources'] = function()
     -- 保留移除固定容量上限前的边界验证；各目标仍属于同一模块级 Controller。
     local module_paths = {}
     for index = 1, 1025 do
-        module_paths[index] = "lualib/logic_" .. index .. ".lua"
+        module_paths["lualib/logic_" .. index .. ".lua"] = true
     end
     assert(managed_register(deployment,
         {module_paths = module_paths, has_service_update = false}, 20000).ok)

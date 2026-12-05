@@ -1,3 +1,4 @@
+require "hotupgrade_test_result" -- 测试开始时加载结果断言工具，候选与替身执行时不额外触发 require。
 --- 只创建测试脚本专用目录内的受信 Patch，不触碰宿主部署目录。
 -- 所有生成的 Patch 子目录共同使用的根路径；Controller 测试从这里读取发布包。
 local root = "build/hotupgrade-tests/patches/"
@@ -48,7 +49,7 @@ local loader_name, loader_path = ...
 assert(loader_name == "test_worker_logic")
 assert(type(loader_path) == "string" and loader_path:sub(-#"/lualib/test_worker_logic.lua") == "/lualib/test_worker_logic.lua")
 local hotupgrade = require "flywow_hotupgrade"
-local rules = hotupgrade.require("hotupgrade_new_rules")
+local rules = package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_new_rules")
 local count = 0
 local M = {}
 function M.value() return rules.value() end
@@ -69,7 +70,7 @@ local new_dependency_v2 = [[return {value = function() return 50 end}]]
 -- 新依赖的候选源码；它再 require 另一个模块以覆盖分层声明路径。
 local new_rules_v2 = [[
 local hotupgrade = require "flywow_hotupgrade"
-local dependency = hotupgrade.require("hotupgrade_new_dependency")
+local dependency = package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_new_dependency")
 return {value = function() return dependency.value() + 2 end}
 ]]
 -- Service Patch 的 new_modules 清单，按依赖先后声明新增模块。
@@ -115,19 +116,19 @@ local cases =
     new_modules = {lualib = {["test_worker_logic.lua"] = module_new_modules_v2,
         ["hotupgrade_new_dependency.lua"] = "return {value = function() return 40 end}",
         ["hotupgrade_new_rules.lua"] = [[local hotupgrade = require "flywow_hotupgrade"
-            local dependency = hotupgrade.require("hotupgrade_new_dependency")
+            local dependency = package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_new_dependency")
             return {value = function() return dependency.value() + 2 end}]]},
         service = {["skynet_hotupgrade_worker.patch"] = new_modules_service}},
     new_modules_concurrent = {lualib = {["test_worker_logic.lua"] = module_new_modules_v2,
         ["hotupgrade_new_dependency.lua"] = "return {value = function() return 40 end}",
         ["hotupgrade_new_rules.lua"] = [[local hotupgrade = require "flywow_hotupgrade"
-            local dependency = hotupgrade.require("hotupgrade_new_dependency")
+            local dependency = package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_new_dependency")
             return {value = function() return dependency.value() + 2 end}]]},
         service = {["skynet_hotupgrade_worker.patch"] = concurrent_new_modules_service}},
     new_modules_failure = {lualib = {["test_worker_logic.lua"] = "error('injected candidate failure')",
         ["hotupgrade_new_dependency.lua"] = "return {value = function() return 40 end}",
         ["hotupgrade_new_rules.lua"] = [[local hotupgrade = require "flywow_hotupgrade"
-            local dependency = hotupgrade.require("hotupgrade_new_dependency")
+            local dependency = package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_new_dependency")
             return {value = function() return dependency.value() + 2 end}]]},
         service = {["skynet_hotupgrade_worker.patch"] = new_modules_service}},
     new_modules_followup = {lualib = {["test_worker_logic.lua"] = module_new_modules_v2,
@@ -135,7 +136,7 @@ local cases =
         ["hotupgrade_new_rules.lua"] = new_rules_v2}},
     new_modules_undeclared = {lualib = {["hotupgrade_bad_new_parent.lua"] = [[
         local hotupgrade = require "flywow_hotupgrade"
-        return hotupgrade.require("hotupgrade_unlisted_dependency")
+        return package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_unlisted_dependency")
     ]], ["hotupgrade_unlisted_dependency.lua"] = "return {value = 2}"},
         service = {["skynet_hotupgrade_worker.patch"] = undeclared_modules_service}},
     new_modules_candidate_undeclared = {lualib = {["test_worker_logic.lua"] = module_new_modules_v2,
@@ -143,7 +144,7 @@ local cases =
         ["hotupgrade_new_rules.lua"] = new_rules_v2}},
     new_modules_candidate_caught_error = {lualib = {["test_worker_logic.lua"] = [[
         local hotupgrade = require "flywow_hotupgrade"
-        local loaded = pcall(hotupgrade.require, "hotupgrade_unlisted_dependency")
+        local loaded = pcall(package.loaded.hotupgrade_test_result.call, hotupgrade.require, "hotupgrade_unlisted_dependency")
         assert(not loaded)
         error("injected unrelated candidate failure")
     ]], ["hotupgrade_unlisted_dependency.lua"] = "return {value = 1}"}},

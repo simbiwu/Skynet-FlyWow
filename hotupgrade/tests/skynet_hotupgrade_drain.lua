@@ -1,3 +1,4 @@
+require "hotupgrade_test_result" -- 测试开始时加载结果断言工具，候选与替身执行时不额外触发 require。
 --- 排空依赖夹具：使用真实 queue、创建和模块许可，由测试消息控制正常操作继续执行。
 local skynet = require "skynet"
 local business_queue = require "skynet.queue"() -- 测试用业务队列；运行中的任务可 yield，以验证热更是否等待队列排空。
@@ -50,8 +51,8 @@ end
 local function create_child(config, unique)
     local hotupgrade = module_state.hotupgrade -- 父测试 Service 保存的 HotUpgrade API，用它创建受管理子 Service。
     -- 通过逻辑唯一名创建或复用排空 Worker 的 Service handle。
-    local service_handle = unique and hotupgrade.uniqueservice("skynet_hotupgrade_drain")
-        or hotupgrade.newservice("skynet_hotupgrade_drain")
+    local service_handle = unique and package.loaded.hotupgrade_test_result.call(hotupgrade.uniqueservice, "skynet_hotupgrade_drain")
+        or package.loaded.hotupgrade_test_result.call(hotupgrade.newservice, "skynet_hotupgrade_drain")
     assert(skynet.call(service_handle, "lua", "init", config).ok)
     module_state.children[#module_state.children + 1] = service_handle
     return service_handle
@@ -93,7 +94,7 @@ end
 
 skynet.start(function()
     module_state.hotupgrade = require "flywow_hotupgrade"
-    module_state.logic = module_state.hotupgrade.require("test_worker_logic")
+    module_state.logic = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade.require, "test_worker_logic")
     module_state.born_value = module_state.logic.value()
     skynet.dispatch("lua", function(session, _source, command, request)
         request = request or {}
@@ -126,13 +127,13 @@ skynet.start(function()
                 wait_for_release("queue")
                 if command == "work" then
                     create_child({init_depth = 1}, request.unique)
-                    module_state.extra = module_state.hotupgrade.require("hotupgrade_extra")
+                    module_state.extra = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade.require, "hotupgrade_extra")
                 end
                 return {value = module_state.logic.value(),
                     extra = module_state.extra and module_state.extra.value()}
             end)
         elseif command == "declare" then
-            module_state.extra = module_state.hotupgrade.require("hotupgrade_extra")
+            module_state.extra = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade.require, "hotupgrade_extra")
             answer = module_state.extra.value()
         elseif command == "nested_load" then
             answer = business_queue(function()
@@ -142,13 +143,13 @@ skynet.start(function()
                 _G.require = function(name)
                     if name == "hotupgrade_extra" then
                         wait_for_release("module")
-                        module_state.dependency = module_state.hotupgrade.require("battle.state_sync.runtime")
+                        module_state.dependency = package.loaded.hotupgrade_test_result.call(module_state.hotupgrade.require, "battle.state_sync.runtime")
                         return original_require(name), source_path
                     end
                     return original_require(name), package.searchpath(name, package.path)
                 end
                 -- 模块加载调用是否成功及其返回表；用于验证排空期间首次加载的结果。
-                local ok, loaded = pcall(module_state.hotupgrade.require, "hotupgrade_extra")
+                local ok, loaded = pcall(package.loaded.hotupgrade_test_result.call, module_state.hotupgrade.require, "hotupgrade_extra")
                 _G.require = original_require
                 assert(ok, loaded)
                 module_state.extra = loaded

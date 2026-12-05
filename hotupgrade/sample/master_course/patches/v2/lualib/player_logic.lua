@@ -1,6 +1,10 @@
 -- V2 普通模块：新的攻击闭包通过首次声明的战斗规则模块计算加成。
 local hotupgrade = require "flywow_hotupgrade"
-local combat_rules = hotupgrade.require("combat_rules") -- 受控声明玩家逻辑依赖的战斗规则模块，便于同一批更新其代码。
+local loaded_combat_rules = hotupgrade.require("combat_rules") -- 受控加载结果；失败交给宿主启动或候选 Stage 处理。
+if not loaded_combat_rules.ok then
+    error(loaded_combat_rules, 0)
+end
+local combat_rules = loaded_combat_rules.value -- 受控声明玩家逻辑依赖的战斗规则模块，便于同一批更新其代码。
 -- V2 combat 模块的导出根表；本文件返回它供普通 require 使用。
 local M = {}
 

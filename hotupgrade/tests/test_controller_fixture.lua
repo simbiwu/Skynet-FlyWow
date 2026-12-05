@@ -126,6 +126,16 @@ package.loaded.flywow_hotupgrade_native =
     end,
 }
 -- 被测试的 Controller 单例；测试通过替身注入其 Skynet/Native 依赖。
+-- 夹具内部文件算法自然返回值在这里转换成与真实 Native 一致的结果。
+for name, fn in pairs(package.loaded.flywow_hotupgrade_native) do
+    package.loaded.flywow_hotupgrade_native[name] = function(...)
+        local value, failure = fn(...)
+        if value == nil then
+            return require("flywow_result").failure(failure.code, failure.message)
+        end
+        return require("flywow_result").success(value)
+    end
+end
 local controller = require "flywow_hotupgrade_controller"
 --- 初始化共享测试 Controller；可指定夹具里的 Service 入口目录。
 ---@param service_path? string 测试用 Service 目录；省略时使用标准 service 目录。
@@ -201,7 +211,7 @@ local function register_module(instance, host_relative_path, service_handle)
 end
 
 -- 模拟目标 State 发送给 Controller 的初始模块声明和 Service 更新能力。
-local metadata = {module_paths = {"lualib/test_worker_logic.lua"}, has_service_update = false}
+local metadata = {module_paths = {["lualib/test_worker_logic.lua"] = true}, has_service_update = false}
 
 return
 {

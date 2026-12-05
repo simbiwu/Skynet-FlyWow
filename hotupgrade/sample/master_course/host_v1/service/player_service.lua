@@ -42,7 +42,11 @@ local function initialize_player()
     end
 
     -- 当前 Service 的稳定模块根表；hotupgrade.require 同时把模块声明给 Controller。
-    logic = hotupgrade.require("player_logic")
+    local loaded_player_logic = hotupgrade.require("player_logic") -- 受控加载结果；失败交给宿主启动或候选 Stage 处理。
+    if not loaded_player_logic.ok then
+        error(loaded_player_logic, 0)
+    end
+    logic = loaded_player_logic.value -- 成功后持有稳定模块表。
     -- 当前玩家的长期私有状态根表；Service Patch 原地改字段，保持该表身份。
     state =
     {

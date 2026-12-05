@@ -21,7 +21,7 @@
 
 ### 当前源码的返回合同（以此节覆盖旧摘录中的返回形式）
 
-当前 HotUpgrade 内部可失败操作使用 FlyWowResult<T>：成功载荷读取 value，失败读取稳定 code、message 和可选 details。公开适配入口 hotupgrade.require、newservice、uniqueservice 保留原生返回值和抛错行为；首次受控加载、许可等待或 Service 创建可能 yield，调用方按原生习惯使用 pcall。
+当前 HotUpgrade 内部可失败操作使用 FlyWowResult<T>：成功载荷读取 value，失败读取稳定 code、message 和可选 details。公开入口 hotupgrade.require 返回 FlyWowResult<table>，newservice、uniqueservice 返回 FlyWowResult<integer>；首次受控加载、许可等待或 Service 创建可能 yield，调用方先检查 ok 再读取 value。
 
 状态合同：snapshot_state 返回 FlyWowResult<any>，restore_state 返回 FlyWowResult<nil>；模块 import_state 和 Service 自定义 restore 返回 FlyWowResult<nil>，自定义 snapshot 返回 FlyWowResult<any>。export_state 返回自然状态值。before_upgrade 与 after_upgrade 固定返回 boolean，只有 true 表示通过，false 表示业务拒绝。回调抛错由明确的候选代码或业务回调边界捕获，再转换为所属操作的结果；不要把 pcall 的布尔值泄漏为内部错误合同。
 
@@ -193,7 +193,11 @@ local function initialize_player()
         return {ok = false, code = "ALREADY_INITIALIZED"}
     end
 
-    logic = hotupgrade.require("player_logic")
+    local logic_result = hotupgrade.require("player_logic") -- 受控操作的统一结果；失败时停止本段初始化或候选构建。
+    if not logic_result.ok then
+        error(logic_result, 0)
+    end
+    logic = logic_result.value
     state =
     {
         weapon = "刀",
@@ -406,7 +410,11 @@ skynet.start(function()
         })
         assert(initialized.ok, initialized.message)
 
-        local player = hot.newservice("player_service") -- 本轮受管理创建的 PlayerService handle。
+        local player_result = hot.newservice("player_service") -- 受控操作的统一结果；失败时停止本段初始化或候选构建。
+        if not player_result.ok then
+            error(player_result, 0)
+        end
+        local player = player_result.value
         local started = skynet.call(player, "lua", "init") -- PlayerService init/register_service 的结果。
         assert(started.ok, started.message)
         local snapshot = skynet.call(player, "lua", "inspect") -- Service 返回的观测快照，用于断言热更前后版本、状态和身份。
@@ -602,7 +610,11 @@ return M
 ```lua
 -- V2 普通模块：新的攻击闭包通过首次声明的战斗规则模块计算加成。
 local hotupgrade = require "flywow_hotupgrade" -- 当前 Service 的受控模块加载、登记和生命周期 API。
-local combat_rules = hotupgrade.require("combat_rules") -- 通过 hotupgrade.require 声明的新增依赖；普通候选执行时从该模块读取规则。
+local combat_rules_result = hotupgrade.require("combat_rules") -- 受控操作的统一结果；失败时停止本段初始化或候选构建。
+if not combat_rules_result.ok then
+    error(combat_rules_result, 0)
+end
+local combat_rules = combat_rules_result.value
 local M = {} -- 候选模块的导出根表，return 后用于本次候选提交。
 
 function M.version()
@@ -670,7 +682,11 @@ local function initialize_player()
         return {ok = false, code = "ALREADY_INITIALIZED"}
     end
 
-    logic = hotupgrade.require("player_logic")
+    local logic_result = hotupgrade.require("player_logic") -- 受控操作的统一结果；失败时停止本段初始化或候选构建。
+    if not logic_result.ok then
+        error(logic_result, 0)
+    end
+    logic = logic_result.value
     state =
     {
         weapon = "剑",
@@ -910,7 +926,11 @@ end
 
 --- 创建受管理 PlayerService 并等待它完成初始化登记。
 local function create_player(hot)
-    local handle = hot.newservice("player_service") -- 新建业务 Service 的 Skynet handle。
+    local handle_result = hot.newservice("player_service") -- 受控操作的统一结果；失败时停止本段初始化或候选构建。
+    if not handle_result.ok then
+        error(handle_result, 0)
+    end
+    local handle = handle_result.value
     expect(skynet.call(handle, "lua", "init"))
     return handle
 end
@@ -1223,9 +1243,11 @@ local function load_and_snapshot_batch_files(controller, batch)
     end
 
     for _, file in ipairs(batch.files) do
-        local old_source, read_failure = hotupgrade_native.read_file(controller.root_path, file.host_relative_path) -- 正式目录中替换前的文件内容；失败时写回它恢复旧版本。
+        local old_source_result = hotupgrade_native.read_file(controller.root_path, file.host_relative_path) -- Native 统一结果，成功载荷与失败诊断分别读取。
+        local old_source = old_source_result.value
+        local read_failure = not old_source_result.ok and old_source_result or nil -- 正式目录中替换前的文件内容；失败时写回它恢复旧版本。
         if old_source == nil then
-            batch.error = flywow_result.failure(native_code(read_failure), "文件准备失败: " .. file.host_relative_path)
+            batch.error = flywow_result.failure(read_failure.code, "文件准备失败: " .. file.host_relative_path)
             return
         end
         file.old_source = old_source
@@ -1364,10 +1386,12 @@ local function deploy_batch_files(controller, batch)
 
     -- 按清单顺序安装；遇到首个失败即停止，只有下标不超过部署进度的文件需要恢复。
     for index, file in ipairs(batch.files) do
-        local file_written, write_failure = hotupgrade_native.replace_file(
-            controller.root_path, file.host_relative_path, file.source)
+        local file_written_result = hotupgrade_native.replace_file(
+            controller.root_path, file.host_relative_path, file.source) -- Native 统一结果，成功载荷与失败诊断分别读取。
+        local file_written = file_written_result.value
+        local write_failure = not file_written_result.ok and file_written_result or nil
         if not file_written then
-            return flywow_result.failure(native_code(write_failure), "部署失败: " .. file.host_relative_path)
+            return flywow_result.failure(write_failure.code, "部署失败: " .. file.host_relative_path)
         end
         batch.deployed_file_count = index
     end
@@ -1909,7 +1933,7 @@ local function stage_service_patch_and_new_modules(new_module_names, service_pat
 end
 ```
 
-私有 `require_module` 检查当前 Update 协程的声明权限，再取得同模块加载锁，调用 `load_and_register_module()`。后者在许可 RPC 返回后用 `module_load_attempt.cache_snapshot` 保存原名与规范别名两个缓存槽，再调用 `load_module_exports()` 校验缓存、加载器路径和模块来源；随后建立别名与本地声明，完成 Controller 登记；失败先回退并返回错误结果。外层先释放锁、唤醒等待者，再把结果交给调用方。公开 require 在这一结果失败时抛错。
+私有 `require_module` 检查当前 Update 协程的声明权限，再取得同模块加载锁，调用 `load_and_register_module()`。后者在许可 RPC 返回后用 `module_load_attempt.cache_snapshot` 保存原名与规范别名两个缓存槽，再调用 `load_module_exports()` 校验缓存、加载器路径和模块来源；随后建立别名与本地声明，完成 Controller 登记；失败先回退并返回错误结果。外层先释放锁、唤醒等待者，再把结果交给调用方。公开 require 原样返回该结果；业务候选若无法继续，可以 error(result, 0) 将结构化失败交给 Stage 捕获。
 
 **【真实源码摘录】** 同文件 `load_and_register_module()` 完成本地模块加载与声明后，发送本批新模块登记的逻辑：
 
@@ -2187,13 +2211,13 @@ local function recover_batch(controller, batch)
     for index = batch.deployed_file_count, 1, -1 do
         -- 当前已替换的正式文件；old_source 保存部署前的内容，false 表示原先不存在。
         local file = batch.files[index]
-        local restore_called, file_restored, restore_failure = pcall(hotupgrade_native.replace_file,
+        local restore_called, restore_result = pcall(hotupgrade_native.replace_file,
             controller.root_path, file.host_relative_path, file.old_source or nil)
-        if not restore_called or not file_restored then
+        if not restore_called or not restore_result.ok then
             recovery_failure = recovery_failure or flywow_result.failure(
-                restore_called and native_code(restore_failure) or "HU_CONTROL_FAILED", file.host_relative_path)
+                restore_called and restore_result.code or "HU_CONTROL_FAILED", file.host_relative_path)
             recovery_errors[#recovery_errors + 1] = file.host_relative_path .. ": "
-                .. tostring(restore_called and native_code(restore_failure) or file_restored)
+                .. tostring(restore_called and restore_result.code or restore_result)
         end
     end
 
@@ -2441,7 +2465,11 @@ local function initialize_player()
         return {ok = false, code = "ALREADY_INITIALIZED"}
     end
 
-    logic = hotupgrade.require("player_logic")
+    local logic_result = hotupgrade.require("player_logic") -- 受控操作的统一结果；失败时停止本段初始化或候选构建。
+    if not logic_result.ok then
+        error(logic_result, 0)
+    end
+    logic = logic_result.value
     state =
     {
         weapon = "霜剑",

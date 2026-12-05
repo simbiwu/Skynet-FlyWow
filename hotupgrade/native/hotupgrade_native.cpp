@@ -546,16 +546,45 @@ int list_lua(lua_State *state)
     }
 }
 
+// Lua 可调用业务边界只返回 FlyWowResult；内部文件实现仍使用 Binding 的栈返回工具。
+// Function 完成析构和异常转换后才构造结果表，此处没有需要跨 Lua 跳转析构的自动对象。
+/// @tparam Function 文件操作入口；一个成功值或 nil/error 诊断位于栈顶。
+/// @param state 当前 Lua 参数栈；转换后栈顶只返回一个结果表。
+/// @return 一个 FlyWowResult；read_file 的成功 false 表示文件不存在。
+template <flywow_lua_binding::Callback Function> int resultCallback(lua_State *state)
+{
+    const int count = LuaBinding::nativeCallback<Function>(state);
+    // 原结果以绝对索引保存；push 新表不改变这些索引。
+    const int value = lua_gettop(state) - count + 1;
+    const bool failed = count == 2 && lua_isnil(state, value);
+    lua_createtable(state, 0, failed ? 3 : 2);
+    lua_pushboolean(state, !failed);
+    lua_setfield(state, -2, "ok");
+    if (failed)
+    {
+        lua_getfield(state, value + 1, "code");
+        lua_setfield(state, -2, "code");
+        lua_getfield(state, value + 1, "message");
+        lua_setfield(state, -2, "message");
+    }
+    else
+    {
+        lua_pushvalue(state, value);
+        lua_setfield(state, -2, "value");
+    }
+    return 1;
+}
+
 } // namespace
 
 // 模块入口直接注册静态方法表；普通回调在注册处接入 C++ 异常边界。
 extern "C" int luaopen_flywow_hotupgrade_native(lua_State *state)
 {
     static const luaL_Reg functions[] = {
-        {"resolve", &LuaBinding::nativeCallback<resolve>},
-        {"list_lua", &LuaBinding::nativeCallback<list_lua>},
-        {"read_file", &LuaBinding::nativeCallback<read_file>},
-        {"replace_file", &LuaBinding::nativeCallback<replace_file>},
+        {"resolve", &resultCallback<resolve>},
+        {"list_lua", &resultCallback<list_lua>},
+        {"read_file", &resultCallback<read_file>},
+        {"replace_file", &resultCallback<replace_file>},
         {nullptr, nullptr},
     };
     luaL_newlib(state, functions);

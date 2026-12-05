@@ -82,17 +82,6 @@ local function has_pending_lifecycle_work(controller)
         or next(controller.module_load_permits) ~= nil
 end
 
---- 从 Native 返回的错误对象提取稳定错误码；没有可用错误码时使用 HU_NATIVE_ERROR。
----@param native_error any Native 文件操作返回的失败值；table 形式读取其中的 code，其他形式使用通用错误码。
----@return string 稳定 Native 错误码。
-local function native_code(native_error)
-    if type(native_error) == "table" then
-        return native_error.code or "HU_NATIVE_ERROR"
-    end
-
-    return "HU_NATIVE_ERROR"
-end
-
 --- 检查从 Service .patch 路径得到的入口名能否交给 Skynet 启动。
 --- 允许斜杠表示子目录，拒绝绝对路径、空路径段、点段和非法字符。
 ---@param service_name any 从 service_path 下的 .patch 相对路径去掉目录前缀和扩展名后得到的入口名。
@@ -208,21 +197,27 @@ function M.initialize(controller_config)
     end
 
     -- 解析后的发布包根目录，以及 Native 解析失败时返回的错误码。
-    local patch_root, code = hotupgrade_native.resolve(controller_config.patch_path .. "/.")
+    local patch_root_result = hotupgrade_native.resolve(controller_config.patch_path .. "/.")
+    local patch_root = patch_root_result.value
+    local code = not patch_root_result.ok and patch_root_result or nil
     if not patch_root then
-        return flywow_result.failure(native_code(code), "Patch 根目录不可用")
+        return flywow_result.failure(code.code, "Patch 根目录不可用")
     end
 
     -- 解析后的宿主根目录，以及路径解析失败时的 Native 错误信息。
-    local root_path, root_error = hotupgrade_native.resolve(controller_config.root_path .. "/.")
+    local root_path_result = hotupgrade_native.resolve(controller_config.root_path .. "/.")
+    local root_path = root_path_result.value
+    local root_error = not root_path_result.ok and root_path_result or nil
     if not root_path then
-        return flywow_result.failure(native_code(root_error), "宿主项目根目录不可用")
+        return flywow_result.failure(root_error.code, "宿主项目根目录不可用")
     end
 
     -- 宿主内 Service 目录的真实路径，以及无效相对路径的错误信息。
-    local resolved_service_path, service_error = hotupgrade_native.resolve(root_path, controller_config.service_path)
+    local resolved_service_path_result = hotupgrade_native.resolve(root_path, controller_config.service_path)
+    local resolved_service_path = resolved_service_path_result.value
+    local service_error = not resolved_service_path_result.ok and resolved_service_path_result or nil
     if not resolved_service_path then
-        return flywow_result.failure(native_code(service_error), "Service 相对目录无效: " .. controller_config.service_path)
+        return flywow_result.failure(service_error.code, "Service 相对目录无效: " .. controller_config.service_path)
     end
 
     -- 所有受管理 State 必须以同一份宿主根路径生成相对文件路径。
@@ -664,7 +659,7 @@ end
 ---@param service_handle integer Skynet 消息头中的真实业务 Service handle；必须与受管理 newservice 返回值一致。
 ---@return FlyWowResult<nil> Service 登记结果。
 function M:register(request, service_handle)
-    -- request.module_paths 是目标 State 的初始声明数组；这里转为路径集合，随后与真实创建记录绑定。
+    -- request.module_paths 是目标 State 的初始声明集合；校验后使用原集合，随后与真实创建记录绑定。
     -- 先校验登记元数据并构造模块集合，失败时不写入 Controller 目标表。
     if math.type(service_handle) ~= "integer" or type(request.module_paths) ~= "table"
         or type(request.has_service_update) ~= "boolean" then
@@ -676,23 +671,15 @@ function M:register(request, service_handle)
     end
 
     -- 把请求中的文件路径数组转成集合，后续可按路径检查 Service 是否声明过模块。
-    local module_paths = {}
-    -- 统计有效文件路径数量，最后与数组长度比较以发现列表空洞。
-    local module_count = 0
-    for index, host_relative_path in pairs(request.module_paths) do
-        if math.type(index) ~= "integer" or index < 1 or index > #request.module_paths
-            or type(host_relative_path) ~= "string" or host_relative_path == "" or module_paths[host_relative_path] then
-            return flywow_result.failure("HU_INVALID_OPTIONS", "模块声明列表无效")
+    -- 接收路径集合；来源关联仍由下方真实 handle 与创建记录核对。
+    local module_paths = request.module_paths
+    for host_relative_path, declared in pairs(module_paths) do
+        if type(host_relative_path) ~= "string" or host_relative_path == "" or declared ~= true then
+            return flywow_result.failure("HU_INVALID_OPTIONS", "模块声明集合无效")
         end
-        module_paths[host_relative_path] = true
-        module_count = module_count + 1
     end
 
-    if module_count ~= #request.module_paths then
-        return flywow_result.failure("HU_INVALID_OPTIONS", "模块声明数组有空洞")
-    end
-
-    -- register 可能先于 newservice 返回；这里 yield 等真实 handle 建好索引后再完成登记。
+    -- 早到登记必须等待原生创建返回真实 handle；不凭入口名猜测归属。
     local creation = self.service_creations[service_handle]
     while not creation do
         if self.native_creations_in_flight == 0 then
@@ -810,10 +797,12 @@ local function freeze_patch_files(controller, batch)
 
     -- 一次扫描并固定所选发布目录的文件列表；排序后按稳定顺序读取和匹配目标。
     -- 发布目录中的 Lua 与 Service Patch 相对路径列表，以及扫描失败时的错误信息。
-    local paths, failure = hotupgrade_native.list_lua(controller.patch_root, batch.patch_dir)
+    local paths_result = hotupgrade_native.list_lua(controller.patch_root, batch.patch_dir)
+    local paths = paths_result.value
+    local failure = not paths_result.ok and paths_result or nil
     if not paths then
         -- 转成 HotUpgrade 对外稳定的错误码，供管理调用方按 code 判断失败类型。
-        local code = native_code(failure)
+        local code = failure.code
         return flywow_result.failure(code,
             code == "HU_PATCH_EMPTY" and "发布包至少要有一个 .lua 或 Service .patch"
                 or "Patch 目录扫描失败: " .. batch.patch_dir)
@@ -836,9 +825,11 @@ local function freeze_patch_files(controller, batch)
     -- relative_path 是当前发布文件相对 Patch 目录的路径，用来读取文件并判定其类别。
     for _, relative_path in ipairs(paths) do
         -- 当前文件的新源码，以及读取失败时 Native 返回的诊断。
-        local source, read_failure = hotupgrade_native.read_file(controller.patch_root, batch.patch_dir .. "/" .. relative_path)
+        local source_result = hotupgrade_native.read_file(controller.patch_root, batch.patch_dir .. "/" .. relative_path)
+        local source = source_result.value
+        local read_failure = not source_result.ok and source_result or nil
         if source == nil or source == false then
-            return flywow_result.failure(source == false and "HU_FILE_NOT_FOUND" or native_code(read_failure),
+            return flywow_result.failure(source == false and "HU_FILE_NOT_FOUND" or read_failure.code,
                 "发布包读取失败: " .. batch.patch_dir .. "/" .. relative_path)
         end
         -- 只编译不执行的检查结果；chunk 证明语法有效，syntax_error 用于报告无效源码。
@@ -967,9 +958,11 @@ local function load_and_snapshot_batch_files(controller, batch)
     -- 旧内容只由 Controller 持有，避免随普通模块文件记录发给目标 Service。
     batch.old_sources = {}
     for _, file in ipairs(batch.files) do
-        local old_source, read_failure = hotupgrade_native.read_file(controller.root_path, file.host_relative_path)
+        local old_source_result = hotupgrade_native.read_file(controller.root_path, file.host_relative_path)
+        local old_source = old_source_result.value
+        local read_failure = not old_source_result.ok and old_source_result or nil
         if old_source == nil then
-            return flywow_result.failure(native_code(read_failure), "文件准备失败: " .. file.host_relative_path)
+            return flywow_result.failure(read_failure.code, "文件准备失败: " .. file.host_relative_path)
         end
         batch.old_sources[file.host_relative_path] = old_source
     end
@@ -1025,10 +1018,12 @@ local function deploy_batch_files(controller, batch)
 
     -- 按清单顺序安装；遇到首个失败即停止，只有下标不超过部署进度的文件需要恢复。
     for index, file in ipairs(batch.files) do
-        local file_written, write_failure = hotupgrade_native.replace_file(
+        local file_written_result = hotupgrade_native.replace_file(
             controller.root_path, file.host_relative_path, file.source)
+        local file_written = file_written_result.value
+        local write_failure = not file_written_result.ok and file_written_result or nil
         if not file_written then
-            return flywow_result.failure(native_code(write_failure), "部署失败: " .. file.host_relative_path)
+            return flywow_result.failure(write_failure.code, "部署失败: " .. file.host_relative_path)
         end
         batch.deployed_file_count = index
     end
@@ -1104,13 +1099,13 @@ local function recover_batch(controller, batch)
         -- 按部署顺序定位已写入的文件，再按路径查找原始内容；false 原样表示旧文件不存在。
         local file = batch.files[index]
         local old_source = batch.old_sources[file.host_relative_path]
-        local restore_called, file_restored, restore_failure = pcall(hotupgrade_native.replace_file,
+        local restore_called, restore_result = pcall(hotupgrade_native.replace_file,
             controller.root_path, file.host_relative_path, old_source or nil)
-        if not restore_called or not file_restored then
+        if not restore_called or not restore_result.ok then
             recovery_failure = recovery_failure or flywow_result.failure(
-                restore_called and native_code(restore_failure) or "HU_CONTROL_FAILED", file.host_relative_path)
+                restore_called and restore_result.code or "HU_CONTROL_FAILED", file.host_relative_path)
             recovery_errors[#recovery_errors + 1] = file.host_relative_path .. ": "
-                .. tostring(restore_called and native_code(restore_failure) or file_restored)
+                .. tostring(restore_called and restore_result.code or restore_result)
         end
     end
 

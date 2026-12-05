@@ -73,7 +73,10 @@ local function resolve_module_identity(name)
     end
 
     -- Native 跟随符号链接得到文件真实路径；后续确认文件在 root_path 内并登记模块名时都使用它。
-    local resolved_path, resolve_failure = hotupgrade_native.resolve(source_path)
+    -- Native 的路径解析结果；失败原样提供机器码，成功路径用于宿主边界校验。
+    local resolved_path_result = hotupgrade_native.resolve(source_path)
+    local resolved_path = resolved_path_result.value
+    local resolve_failure = not resolved_path_result.ok and resolved_path_result or nil
     if not resolved_path then
         local code = type(resolve_failure) == "table" and resolve_failure.code or "HU_INVALID_PATH"
         local message = type(resolve_failure) == "table" and resolve_failure.message or tostring(resolve_failure)
@@ -111,25 +114,42 @@ end
 -- 与 Controller Service 使用同一原生消息协议；不建立独立协议/RPC 模块。
 skynet.register_protocol({name = "hotupgrade", id = hotupgrade_common.PROTOCOL_ID, pack = skynet.pack, unpack = skynet.unpack})
 
+--- 公开创建与取消入口调用 Controller；RPC 异常转换为统一结果，不解析错误文本。
+---@param command string Controller 的创建、唯一创建或取消命令。
+---@param request table 已整理的命令参数；由 Controller 验证业务字段。
+---@return FlyWowResult<any> Controller 结果或 HU_RPC_FAILED；调用可能 yield。
+local function call_controller(command, request)
+    -- 获取控制面 handle 也可能调用原生 uniqueservice，须在同一异常边界内。
+    local called, answer = pcall(function()
+        return skynet.call(get_hotupgrade_handle(), "hotupgrade", command, request)
+    end)
+    if not called then
+        return flywow_result.failure("HU_RPC_FAILED", tostring(answer))
+    end
+    return answer
+end
+
 --- 通过 Controller 记录并调用 Skynet newservice 创建受管理 Service。
---- 创建 RPC 可能 yield；成功返回 handle，Controller 失败或原生调用抛错时按 Skynet API 习惯抛错。
+--- 创建 RPC 可能 yield；成功返回 handle 的结果，失败保留 Controller 诊断或报告 RPC 异常。
 ---@param service_name string 要启动的 Skynet Service 入口名，例如 player_service；Controller 原样传给 skynet.newservice。
 ---@param ... any 传给新 Service 的入口参数；Controller 不解析，原样交给 skynet.newservice。
----@return integer service_handle 成功返回原生 handle；失败抛错，调用方可按原生 Skynet 入口使用 pcall。
+---@return FlyWowResult<integer> 成功载荷为 Service handle；失败为 Controller 错误或 HU_RPC_FAILED。
 function M.newservice(service_name, ...)
     -- table.pack 保留参数总数和中间的 nil，Controller 会原样转给 skynet.newservice。
-    -- Controller 用 FlyWowResult 返回新 Service handle；本包装把失败转成 Skynet API 风格的异常。
-    local answer = skynet.call(get_hotupgrade_handle(), "hotupgrade", "newservice",
+    -- Controller 返回创建记录中的 handle；公开入口将其作为成功载荷返回。
+    local answer = call_controller("newservice",
         {service_name = service_name, arguments = table.pack(...)})
-    assert(answer.ok, tostring(answer.code) .. ": " .. tostring(answer.message))
-    return answer.value.service_handle
+    if not answer.ok then
+        return answer
+    end
+    return flywow_result.success(answer.value.service_handle)
 end
 
 --- 按 Controller 内的逻辑名创建或复用受管理 Service；同名并发调用会等待同一次创建结果。
---- 本地唯一名等待和创建可能 yield；传入 true 的全局唯一形式会抛错，调用方按原生入口使用 pcall。
+--- 本地唯一名等待和创建可能 yield；全局唯一形式返回失败结果。
 ---@param name_or_global string|boolean 本地唯一时传 Service 逻辑名；传 true 表示不支持的全局唯一形式。
 ---@param ... any 除第一个参数外的原生启动参数；仅首次创建时生效，Controller 原样转交 Skynet。
----@return integer service_handle 成功返回原生 handle；失败抛错，调用方可按原生 Skynet 入口使用 pcall。
+---@return FlyWowResult<integer> 成功载荷为 Service handle；失败为 Controller 错误或 HU_RPC_FAILED。
 function M.uniqueservice(name_or_global, ...)
     -- 保留调用方全部启动参数及 nil 位置，原样交给 Controller 查找或创建唯一 Service。
     local arguments = table.pack(...)
@@ -142,16 +162,18 @@ function M.uniqueservice(name_or_global, ...)
         arguments = table.pack(table.unpack(arguments, 2, arguments.n))
     end
 
-    -- 调用 Controller 查询或创建唯一 Service；返回原生 handle，Skynet RPC 抛错时继续向调用方抛出。
-    -- Controller 用 FlyWowResult 返回唯一 Service handle；RPC 或创建失败仍按 Skynet 入口习惯抛错。
-    local answer = skynet.call(get_hotupgrade_handle(), "hotupgrade", "uniqueservice",
+    -- 调用 Controller 查询或创建唯一 Service；返回统一结果，RPC 异常在 call_controller 中捕获。
+    -- Controller 用 FlyWowResult 返回唯一 Service handle；创建失败保留原结果，成功提取 handle。
+    local answer = call_controller("uniqueservice",
         {
             service_name = name,     -- Controller 内复用或创建的 Service 逻辑名。
             global       = global,   -- 保留原生重载标记；Controller 会明确拒绝全局唯一形式。
             arguments    = arguments, -- 除名字外的原生启动参数及 nil 位置，按原顺序传给 Skynet。
         })
-    assert(answer.ok, tostring(answer.code) .. ": " .. tostring(answer.message))
-    return answer.value.service_handle
+    if not answer.ok then
+        return answer
+    end
+    return flywow_result.success(answer.value.service_handle)
 end
 
 --- 通知 Controller 终止尚未登记的受管理 Service，并删除它的创建记录。
@@ -159,7 +181,7 @@ end
 ---@param service_handle integer hotupgrade.newservice 返回的目标 handle；Controller 用它找到创建记录并核对创建者。
 ---@return FlyWowResult<nil> 取消结果。
 function M.cancel_service_creation(service_handle)
-    return skynet.call(get_hotupgrade_handle(), "hotupgrade", "cancel_service_creation",
+    return call_controller("cancel_service_creation",
         {service_handle = service_handle})
 end
 
@@ -687,19 +709,16 @@ function M.register_service(registration)
     -- 回调和 Service Patch 配置检查通过后，保存配置、注册消息处理器，再向 Controller 登记模块清单。
     module_state.registration_config = registration
     skynet.dispatch("hotupgrade", dispatch_upgrade_command)
-    -- 收集已声明的宿主相对文件路径并排序，供 Controller 精确匹配发布文件。
+    -- 登记只需要文件路径集合；排序和数组下标不参与目标匹配。
     local module_paths = {}
     for host_relative_path in pairs(module_state.declared_modules) do
-        module_paths[#module_paths + 1] = host_relative_path
+        module_paths[host_relative_path] = true
     end
 
-    -- 按文件路径排序，使同一组声明发送给 Controller 的顺序固定。
-    table.sort(module_paths)
-    ---@type FlyWowHotUpgradeTargetMetadata
-    -- 发给 Controller 的登记快照；业务状态、函数和回调不跨 Lua State 传递。
+    -- 将已声明路径与本 State 的 Service Patch 能力一起提交，Controller 不接收业务状态。
     local metadata =
     {
-        module_paths       = module_paths,          -- 已排序的宿主相对文件路径；Controller 用它匹配本批普通候选。
+        module_paths       = module_paths,          -- 宿主相对文件路径集合；Controller 用它匹配本批普通候选。
         has_service_update = service_update ~= nil, -- Service 是否提供应用和恢复 Service Patch 的本地接口。
     }
     -- Controller 登记 RPC 是否正常返回，以及它对本 State 登记请求的答复。
@@ -732,7 +751,6 @@ end
 local function load_module_exports(module_identity, module_load_attempt)
     -- 读取本次确认的文件身份与缓存快照，先拒绝来源不明或别名占用。
     local require_name = module_identity.require_name
-    local source_path = module_identity.source_path
     local resolved_path = module_identity.resolved_path
     local canonical_name = module_identity.canonical_name
     module_load_attempt.module_exports = module_load_attempt.cache_snapshot.module
@@ -768,15 +786,17 @@ local function load_module_exports(module_identity, module_load_attempt)
             if type(loader_path) ~= "string" then
                 return flywow_result.failure("HU_INVALID_PATH", "原生 require 返回了无效模块路径: " .. require_name)
             end
-            local actual_path, path_failure = hotupgrade_native.resolve(loader_path)
+            -- 加载器返回路径的规范化结果；只与首次搜索固定的路径比较。
+            local actual_path_result = hotupgrade_native.resolve(loader_path)
+            local actual_path = actual_path_result.value
+            local path_failure = not actual_path_result.ok and actual_path_result or nil
             if actual_path ~= resolved_path then
                 local message = type(path_failure) == "table" and path_failure.message or tostring(path_failure)
                 return flywow_result.failure("HU_INVALID_PATH",
                     "模块加载来源与 package.path 不一致: " .. require_name .. ": " .. message)
             end
         else
-            local loadfile_succeeded, loader_chunk = pcall(loadfile, source_path, "t")
-            if require ~= skynet_require.require or not loadfile_succeeded or not loader_chunk then
+            if require ~= skynet_require.require then
                 return flywow_result.failure("HU_INVALID_PATH",
                     "加载器未提供可确认的模块来源: " .. require_name)
             end
@@ -965,6 +985,15 @@ require_module = function(module_identity)
         return require_module(module_identity)
     end
 
+    -- 已声明模块的原名缓存；来源和别名均有效时直接返回，不创建首次加载记录。
+    local cached = package.loaded[module_identity.require_name]
+    if module_state.declared_modules[host_relative_path] and type(cached) == "table"
+        and module_state.module_sources[cached] == module_identity.resolved_path
+        and rawequal(package.loaded[canonical_name], cached)
+        and package.preload[module_identity.require_name] == nil and package.preload[canonical_name] == nil then
+        return flywow_result.success(cached)
+    end
+
     module_load =
     {
         owner    = coroutine.running(), -- 当前负责完成首次加载的协程；同协程递归加载会被拒绝。
@@ -980,27 +1009,23 @@ require_module = function(module_identity)
 end
 
 --- 加载并登记一个普通 Lua 模块，返回当前 Lua State 的模块导出表。
---- 保持 require 的成功单值和失败抛错行为；首次加载、许可或并发等待可能 yield，失败可由调用方用 pcall 捕获。
+--- 首次加载、许可或并发等待可能 yield；成功返回稳定模块表，失败返回结构化诊断。
 ---@param name string 调用方原有的 require 模块名；本函数用 package.path 定位文件，再向 Controller 登记统一模块名。
----@return table module_exports 成功返回稳定模块表；失败抛错，可能 yield。
+---@return FlyWowResult<table> 成功载荷为稳定模块表；失败保留加载或登记诊断，可能 yield。
 function M.require(name)
-    -- 保持原生 require 的参数错误行为，随后确认模块名对应的真实文件身份。
+    -- 检查公开入口的模块名参数，随后确认模块名对应的真实文件身份。
     if type(name) ~= "string" or name == "" then
-        error("HU_INVALID_REQUEST: 模块名无效", 2)
+        return flywow_result.failure("HU_INVALID_REQUEST", "模块名无效")
     end
 
     -- 参数形状通过后解析模块真实路径与统一身份，再进入受控加载和登记。
     local identity_result = resolve_module_identity(name)
     if not identity_result.ok then
-        error(identity_result.code .. ": " .. identity_result.message, 2)
+        return identity_result
     end
 
-    -- 身份校验通过后才加载并登记模块；失败仍按原生 require 抛错。
-    local require_result = require_module(identity_result.value)
-    if not require_result.ok then
-        error(tostring(require_result.code or "HU_MODULE_LOAD_FAILED") .. ": " .. tostring(require_result.message), 2)
-    end
-    return require_result.value
+    -- 身份校验通过后才加载并登记模块；原样传递加载和登记结果。
+    return require_module(identity_result.value)
 end
 
 return M

@@ -1,3 +1,4 @@
+require "hotupgrade_test_result" -- 测试开始时加载结果断言工具，候选与替身执行时不额外触发 require。
 --- 普通 Lua 状态图、模块身份、状态迁移与安全点失败合同。
 local patch = require "flywow_hotupgrade_module_patch"
 local flywow_result = require "flywow_result" -- 统一结果表模块；本测试先核对它的 success/failure 结构。
@@ -316,18 +317,29 @@ package.loaded.skynet =
     end,
 }
 package.loaded["skynet.require"] = {require = original_require}
-package.loaded.flywow_hotupgrade_native = {resolve = function(path) return path end}
+package.loaded.flywow_hotupgrade_native = {resolve = function(path) return flywow_result.success(path) end}
 local hotupgrade = require "flywow_hotupgrade" -- 当前独立 Lua State 的受控模块加载和登记 API。
 assert(unique_calls == 0, "文件顶部加载公开入口不能查询 Controller")
-assert(hotupgrade.newservice("fixture_service", "first", nil, "last") == 101)
+-- 直接验证公开合同：正常失败不抛错，创建成功载荷不再要求调用方理解 Controller record。
+local invalid_name = hotupgrade.require(false) -- 非法模块名的公开失败结果。
+assert(not invalid_name.ok and invalid_name.code == "HU_INVALID_REQUEST")
+local direct_creation = hotupgrade.newservice("fixture_service") -- 受管理创建的公开成功载荷。
+assert(direct_creation.ok and direct_creation.value == 101)
+local original_rpc = package.loaded.skynet.call -- 临时模拟原生 RPC 抛错，验证边界转换。
+package.loaded.skynet.call = function() error("fixture RPC failed") end
+local failed_creation = hotupgrade.newservice("fixture_service") -- RPC 异常转换后的正常失败。
+package.loaded.skynet.call = original_rpc
+assert(not failed_creation.ok and failed_creation.code == "HU_RPC_FAILED")
+
+assert(package.loaded.hotupgrade_test_result.call(hotupgrade.newservice, "fixture_service", "first", nil, "last") == 101)
 assert(unique_calls == 1)
 assert(forwarded.newservice.service_name == "fixture_service")
 assert(forwarded.newservice.arguments.n == 3 and forwarded.newservice.arguments[1] == "first"
     and forwarded.newservice.arguments[2] == nil and forwarded.newservice.arguments[3] == "last")
-assert(hotupgrade.uniqueservice("fixture_unique", "one", nil, "three") == 102)
+assert(package.loaded.hotupgrade_test_result.call(hotupgrade.uniqueservice, "fixture_unique", "one", nil, "three") == 102)
 assert(forwarded.uniqueservice.service_name == "fixture_unique" and not forwarded.uniqueservice.global)
 assert(forwarded.uniqueservice.arguments.n == 3 and forwarded.uniqueservice.arguments[2] == nil)
-assert(hotupgrade.uniqueservice(true, "global_name", "arg") == 102)
+assert(package.loaded.hotupgrade_test_result.call(hotupgrade.uniqueservice, true, "global_name", "arg") == 102)
 assert(forwarded.uniqueservice.global and forwarded.uniqueservice.service_name == "global_name")
 assert(forwarded.uniqueservice.arguments.n == 1 and forwarded.uniqueservice.arguments[1] == "arg")
 assert(hotupgrade.cancel_service_creation(101).ok and forwarded.cancel.service_handle == 101)
@@ -353,7 +365,7 @@ assert(coroutine.resume(registration_thread) and coroutine.status(registration_t
 pause_service_registration = false
 local registration_module -- 首次登记成功后加载得到的模块导出表。
 local registration_waiter = coroutine.create(function() -- 在登记 RPC 未完成时并发 require 的等待协程。
-    registration_module = hotupgrade.require("hotupgrade_registration_waiter")
+    registration_module = package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_registration_waiter")
 end)
 assert(coroutine.resume(registration_waiter) and coroutine.status(registration_waiter) == "suspended")
 assert(begin_count == 0, "登记结果未确定前 require 不应申请普通模块许可")
@@ -448,7 +460,7 @@ for _, failure in ipairs({"execute", "path", "register", "rpc"}) do
         return value, failure == "path" and "other.lua" or path
     end
     fail_registration = failure
-    local loaded_ok = pcall(hotupgrade.require, "hotupgrade_extra") -- 首次受控加载的 pcall 成功标志。
+    local loaded_ok = pcall(package.loaded.hotupgrade_test_result.call, hotupgrade.require, "hotupgrade_extra") -- 首次受控加载的 pcall 成功标志。
     _G.require = original_require
     assert(not loaded_ok and next(permits) == nil)
     assert(package.loaded.hotupgrade_extra == nil and package.loaded["lualib.hotupgrade_extra"] == nil)
@@ -458,7 +470,7 @@ fail_registration = "permit"
 local permit_rejected_cache = {} -- 许可拒绝场景下的预存 package.loaded 值快照。
 package.loaded.hotupgrade_extra = permit_rejected_cache
 package.loaded["lualib.hotupgrade_extra"] = permit_rejected_cache
-assert(not pcall(hotupgrade.require, "hotupgrade_extra"))
+assert(not pcall(package.loaded.hotupgrade_test_result.call, hotupgrade.require, "hotupgrade_extra"))
 assert(package.loaded.hotupgrade_extra == permit_rejected_cache)
 assert(package.loaded["lualib.hotupgrade_extra"] == permit_rejected_cache)
 package.loaded.hotupgrade_extra = nil
@@ -466,15 +478,15 @@ package.loaded["lualib.hotupgrade_extra"] = nil
 fail_registration = false
 -- 登记失败后新增的来源记录也必须撤销；不能把留下的表当成合法既有缓存。
 package.loaded.hotupgrade_extra = last_loaded_value
-local loaded_ok, load_error = pcall(hotupgrade.require, "hotupgrade_extra") -- 首次受控加载的 pcall 成功标志。
+local loaded_ok, load_error = pcall(package.loaded.hotupgrade_test_result.call, hotupgrade.require, "hotupgrade_extra") -- 首次受控加载的 pcall 成功标志。
 assert(not loaded_ok and tostring(load_error):find("HU_INVALID_PATH", 1, true), tostring(loaded_ok) .. ": " .. tostring(load_error))
 assert(package.loaded.hotupgrade_extra == last_loaded_value and next(permits) == nil)
 package.loaded.hotupgrade_extra = nil
 fail_registration = false
 local declarations_before = begin_count -- 加载额外模块之前 Controller 已登记模块的数量。
-local extra = hotupgrade.require("hotupgrade_extra") -- 通过受控 require 加载的额外模块。
+local extra = package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_extra") -- 通过受控 require 加载的额外模块。
 assert(extra.value() == 1 and begin_count == declarations_before + 1 and next(permits) == nil)
-assert(hotupgrade.require("hotupgrade_extra") == extra and begin_count == declarations_before + 1)
+assert(package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_extra") == extra and begin_count == declarations_before + 1)
 assert(package.loaded["lualib.hotupgrade_extra"] == extra)
 local original_value = extra.value -- extra 模块加载前保存的业务字段值。
 assert(target_control("prepare", 7).ok)
@@ -512,14 +524,14 @@ end
 write_new_module_fixture("hotupgrade_new_dependency", "return {value = function() return 40 end}")
 write_new_module_fixture("hotupgrade_new_rules", [[
 local hotupgrade = require "flywow_hotupgrade"
-local dependency = hotupgrade.require("hotupgrade_new_dependency")
+local dependency = package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_new_dependency")
 return {value = function() return dependency.value() + 2 end}
 ]])
 write_new_module_fixture("hotupgrade_early_module", "return {value = 1}")
 write_new_module_fixture("hotupgrade_unlisted_dependency", "return {value = 1}")
 write_new_module_fixture("hotupgrade_bad_new_parent", [[
 local hotupgrade = require "flywow_hotupgrade"
-return hotupgrade.require("hotupgrade_unlisted_dependency")
+return package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_unlisted_dependency")
 ]])
 registration.service_update = {state = {}, functions = {}}
 local declarations_before_new_modules = begin_count -- 登记新增依赖前已声明模块数量，验证新增模块不会混入普通登记。
@@ -536,7 +548,7 @@ patch.stage = function(...)
     local permits_before_stage = begin_count
     local loaded           -- 清单外模块是否意外加载成功。
     local undeclared_error -- 首次 Update 上下文拒绝清单外模块的结构化错误。
-    loaded, undeclared_error = pcall(hotupgrade.require, "hotupgrade_early_module")
+    loaded, undeclared_error = pcall(package.loaded.hotupgrade_test_result.call, hotupgrade.require, "hotupgrade_early_module")
     assert(not loaded and tostring(undeclared_error):find("HU_NEW_MODULE_NOT_DECLARED", 1, true))
     assert(begin_count == permits_before_stage)
     return original_stage(...)
@@ -561,13 +573,13 @@ patch.stage = original_stage
 assert(new_module_update.ok, tostring(new_module_update.code) .. ": " .. tostring(new_module_update.message))
 assert(begin_count == declarations_before_new_modules)
 assert(table.concat(new_module_registrations, ",") == "lualib/hotupgrade_new_dependency.lua,lualib/hotupgrade_new_rules.lua")
-assert(hotupgrade.require("hotupgrade_new_rules").value() == 42)
+assert(package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_new_rules").value() == 42)
 assert(target_control("finish", 8).ok)
 active_new_module_batch = "fixture:9"
 assert(target_control("prepare", 9).ok)
 local early_service_patch_source = [[return function()
     local hotupgrade = require "flywow_hotupgrade"
-    hotupgrade.require("hotupgrade_early_module")
+    package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_early_module")
     return {new_modules = {"hotupgrade_early_module"}}
 end]]
 local early_result = target_control("update", 9, {service_patch_source = early_service_patch_source}) -- 新模块登记窗口开放前发送 Update 的失败结果。
@@ -594,11 +606,11 @@ assert(package.loaded.hotupgrade_early_module == nil and package.loaded["lualib.
 assert(target_control("abort", 11).ok)
 -- 登记失败已回退缓存；Abort 清理批次上下文后，保留在测试目录的文件可普通重试。
 local declarations_before_retry = begin_count -- 失败前的许可计数，用于确认重试重新申请。
-local retried_new_module = hotupgrade.require("hotupgrade_early_module") -- 夹具文件仍在，重试普通首次加载。
+local retried_new_module = package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_early_module") -- 夹具文件仍在，重试普通首次加载。
 assert(retried_new_module.value == 1 and begin_count == declarations_before_retry + 1 and next(permits) == nil)
 assert(package.loaded.hotupgrade_early_module == retried_new_module)
 assert(package.loaded["lualib.hotupgrade_early_module"] == retried_new_module)
-assert(hotupgrade.require("hotupgrade_new_rules").value() == 42)
+assert(package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_new_rules").value() == 42)
 for _, name in ipairs({"hotupgrade_new_dependency", "hotupgrade_new_rules", "hotupgrade_early_module",
     "hotupgrade_unlisted_dependency", "hotupgrade_bad_new_parent"}) do
     assert(os.remove("build/hotupgrade-tests/host/lualib/" .. name .. ".lua"))
@@ -620,7 +632,7 @@ assert(coroutine.resume(failed_registration_thread) and coroutine.status(failed_
 pause_service_registration = false
 local failed_require_error -- 等待登记失败的普通 require 协程捕获的错误。
 local failed_require_thread = coroutine.create(function() -- 执行上述失败 require 的协程句柄。
-    local loaded, failure = pcall(isolated_hotupgrade.require, "hotupgrade_registration_waiter") -- 隔离 HotUpgrade 实例的 require 是否成功。
+    local loaded, failure = pcall(package.loaded.hotupgrade_test_result.call, isolated_hotupgrade.require, "hotupgrade_registration_waiter") -- 隔离 HotUpgrade 实例的 require 是否成功。
     assert(not loaded)
     failed_require_error = failure
 end)

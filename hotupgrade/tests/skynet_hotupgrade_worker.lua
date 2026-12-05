@@ -1,3 +1,4 @@
+require "hotupgrade_test_result" -- 测试开始时加载结果断言工具，候选与替身执行时不额外触发 require。
 --- 现存 Service 夹具：所有业务状态和函数保持在自己的 Lua State。
 local startup_arguments = table.pack(...)
 local startup_mode = ... -- Skynet 启动参数选择 worker 的特殊测试行为。
@@ -13,7 +14,7 @@ require "skynet.manager"
 local business_queue = require "skynet.queue"() -- 模拟排队中的业务协程，验证热更等待期间是否仍在运行。
 local holding = false -- 仅测试观察 queue 中可 yield 业务是否仍未退出。
 local hotupgrade = require "flywow_hotupgrade" -- 当前 State 的受管理热更 API。
-local logic = hotupgrade.require("test_worker_logic") -- 本 worker 登记并使用的业务逻辑模块。
+local logic = package.loaded.hotupgrade_test_result.call(hotupgrade.require, "test_worker_logic") -- 本 worker 登记并使用的业务逻辑模块。
 local runtime -- 供命令处理器观察的业务运行状态。
 local package_logic -- 保存模块根表中的既有函数引用，用于验证热更不会改写旧引用。
 local settings -- 由普通 require 加载的配置模块，验证原生加载路径。
@@ -139,9 +140,9 @@ local function initialize(request)
 end
 
 skynet.start(function()
-    runtime = hotupgrade.require("battle.state_sync.runtime")
-    package_logic = hotupgrade.require("packages.demo")
-    settings = hotupgrade.require("config.settings")
+    runtime = package.loaded.hotupgrade_test_result.call(hotupgrade.require, "battle.state_sync.runtime")
+    package_logic = package.loaded.hotupgrade_test_result.call(hotupgrade.require, "packages.demo")
+    settings = package.loaded.hotupgrade_test_result.call(hotupgrade.require, "config.settings")
     cached = logic.value
     module_identity = logic
     if startup_mode then
@@ -208,22 +209,22 @@ skynet.start(function()
                 extra_value = extra_logic and extra_logic.value(),
             }
         elseif command == "check_declarations" then
-            assert(hotupgrade.require("test_worker_logic") == logic)
-            assert(hotupgrade.require("config.settings") == settings)
+            assert(package.loaded.hotupgrade_test_result.call(hotupgrade.require, "test_worker_logic") == logic)
+            assert(package.loaded.hotupgrade_test_result.call(hotupgrade.require, "config.settings") == settings)
 
             -- 原始 require 名已等于统一模块名时，未知缓存仍须拒绝，不能仅凭名称相同认定文件来源。
             local original_settings = package.loaded["config.settings"] -- 本测试结束后恢复已登记模块缓存。
             local conflicting       = {}                                -- 模拟来源不明的占位表，不得被覆盖或登记。
             package.loaded["config.settings"] = conflicting
-            local ok, message = pcall(hotupgrade.require, "config.settings") -- 并发冲突测试中 hotupgrade.require 是否正常返回。
+            local ok, message = pcall(package.loaded.hotupgrade_test_result.call, hotupgrade.require, "config.settings") -- 并发冲突测试中 hotupgrade.require 是否正常返回。
             assert(not ok and tostring(message):find("HU_INVALID_PATH", 1, true))
             assert(package.loaded["config.settings"] == conflicting)
             package.loaded["config.settings"] = original_settings
-            assert(hotupgrade.require("config.settings") == settings)
+            assert(package.loaded.hotupgrade_test_result.call(hotupgrade.require, "config.settings") == settings)
 
             -- 统一模块名已被缓存或 preload 占用时，连原始 require 名缓存也不能新增。
             package.loaded["lualib.hotupgrade_extra"] = conflicting
-            ok, message = pcall(hotupgrade.require, "hotupgrade_extra")
+            ok, message = pcall(package.loaded.hotupgrade_test_result.call, hotupgrade.require, "hotupgrade_extra")
             assert(not ok and tostring(message):find("HU_DUPLICATE_MODULE", 1, true))
             assert(package.loaded["lualib.hotupgrade_extra"] == conflicting)
             assert(package.loaded.hotupgrade_extra == nil)
@@ -231,13 +232,13 @@ skynet.start(function()
 
             local preload_loader = function() return conflicting end -- 临时注入 package.preload 的冲突加载器，验证缓存身份检查。
             package.preload["lualib.hotupgrade_extra"] = preload_loader
-            ok, message = pcall(hotupgrade.require, "hotupgrade_extra")
+            ok, message = pcall(package.loaded.hotupgrade_test_result.call, hotupgrade.require, "hotupgrade_extra")
             assert(not ok and tostring(message):find("HU_DUPLICATE_MODULE", 1, true))
             assert(package.preload["lualib.hotupgrade_extra"] == preload_loader)
             assert(package.loaded.hotupgrade_extra == nil and package.loaded["lualib.hotupgrade_extra"] == nil)
             package.preload["lualib.hotupgrade_extra"] = nil
             package.preload["lualib.test_worker_logic"] = preload_loader
-            ok, message = pcall(hotupgrade.require, "test_worker_logic")
+            ok, message = pcall(package.loaded.hotupgrade_test_result.call, hotupgrade.require, "test_worker_logic")
             assert(not ok and tostring(message):find("HU_DUPLICATE_MODULE", 1, true))
             assert(package.loaded.test_worker_logic == logic and package.loaded["lualib.test_worker_logic"] == logic)
             assert(package.preload["lualib.test_worker_logic"] == preload_loader)
@@ -245,7 +246,7 @@ skynet.start(function()
 
             -- 普通 require 先加载的表没有本入口的来源记录；拒绝时必须保留原缓存且不建别名。
             local ordinarily_loaded = require("hotupgrade_extra")
-            ok, message = pcall(hotupgrade.require, "hotupgrade_extra")
+            ok, message = pcall(package.loaded.hotupgrade_test_result.call, hotupgrade.require, "hotupgrade_extra")
             assert(not ok and tostring(message):find("HU_INVALID_PATH", 1, true))
             assert(package.loaded.hotupgrade_extra == ordinarily_loaded)
             assert(package.loaded["lualib.hotupgrade_extra"] == nil)
@@ -259,14 +260,14 @@ skynet.start(function()
                     package.loaded[name] = conflicting
                     return conflicting, loader_path or nil
                 end
-                ok, message = pcall(hotupgrade.require, "hotupgrade_extra")
+                ok, message = pcall(package.loaded.hotupgrade_test_result.call, hotupgrade.require, "hotupgrade_extra")
                 _G.require = original_require
                 assert(not ok and tostring(message):find("HU_INVALID_PATH", 1, true))
                 assert(package.loaded.hotupgrade_extra == nil and package.loaded["lualib.hotupgrade_extra"] == nil)
             end
 
             for _, name in ipairs({"hotupgrade_test_options", "missing_module"}) do
-                ok, message = pcall(hotupgrade.require, name)
+                ok, message = pcall(package.loaded.hotupgrade_test_result.call, hotupgrade.require, name)
                 assert(not ok and tostring(message):find("HU_INVALID_PATH", 1, true))
             end
 
@@ -274,11 +275,11 @@ skynet.start(function()
             local original_call = skynet.call -- 被暂时替换的 Skynet RPC 函数，测试后必须恢复。
             skynet.call = function(target, protocol, operation, declaration)
                 if operation == "register_module" then
-                    return {ok = false, message = "injected declaration failure"}
+                    return {ok = false, code = "HU_FIXTURE_FAILED", message = "injected declaration failure"}
                 end
                 return original_call(target, protocol, operation, declaration)
             end
-            ok, message = pcall(hotupgrade.require, "hotupgrade_extra")
+            ok, message = pcall(package.loaded.hotupgrade_test_result.call, hotupgrade.require, "hotupgrade_extra")
             skynet.call = original_call
             assert(not ok and tostring(message):find("injected declaration failure", 1, true))
             assert(package.loaded["lualib.hotupgrade_extra"] == nil and package.loaded.hotupgrade_extra == nil)
@@ -305,7 +306,7 @@ skynet.start(function()
                 end
                 return original_require(name)
             end
-            local loaded_ok, loaded_value = pcall(hotupgrade.require, "hotupgrade_extra") -- 受控 require 是否成功完成。
+            local loaded_ok, loaded_value = pcall(package.loaded.hotupgrade_test_result.call, hotupgrade.require, "hotupgrade_extra") -- 受控 require 是否成功完成。
             _G.require = original_require
             assert(loaded_ok, loaded_value)
             extra_logic = loaded_value
@@ -319,7 +320,7 @@ skynet.start(function()
                 end
                 return original_require(name)
             end
-            local loaded_ok = pcall(hotupgrade.require, "hotupgrade_extra") -- 受控 require 是否成功完成。
+            local loaded_ok = pcall(package.loaded.hotupgrade_test_result.call, hotupgrade.require, "hotupgrade_extra") -- 受控 require 是否成功完成。
             _G.require = original_require
             assert(not loaded_ok and package.loaded.hotupgrade_extra == nil
                 and package.loaded["lualib.hotupgrade_extra"] == nil)
@@ -333,7 +334,7 @@ skynet.start(function()
                 while not dependency_registration_started do
                     skynet.sleep(1)
                 end
-                local ok, message = pcall(hotupgrade.require, "hotupgrade_new_rules") -- 并发冲突测试中 hotupgrade.require 是否正常返回。
+                local ok, message = pcall(package.loaded.hotupgrade_test_result.call, hotupgrade.require, "hotupgrade_new_rules") -- 并发冲突测试中 hotupgrade.require 是否正常返回。
                 new_module_conflict_result = {ok = ok, message = tostring(message)}
                 skynet.call = original_call
             end)
@@ -357,7 +358,7 @@ skynet.start(function()
             end
             answer = new_module_conflict_result
         elseif command == "declare" then
-            extra_logic = hotupgrade.require("hotupgrade_extra")
+            extra_logic = package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_extra")
             answer = extra_logic.value()
         elseif command == "bump" then
             if hotupgrade.patching then
