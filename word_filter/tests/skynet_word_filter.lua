@@ -4,34 +4,42 @@ local skynet = require "skynet"
 require "skynet.manager" --- 注册测试退出所需的 skynet.abort，不创建额外 Service。
 local word_filter = require "flywow_word_filter"
 
----@alias flywow_word_filter_test_command 'run'
----@type flywow_word_filter_test_command
+---@alias FlyWowWordFilterTestCommand 'run'
+---@type FlyWowWordFilterTestCommand
 local TEST_COMMAND = "run"
 
 ---@type 'worker'|nil
 local role = ... --- Skynet 启动参数；此处仅取固定的第一个参数，不向业务转发 varargs。
 
+--- 成功用例读取载荷前检查 Result；合法 false 原样返回，失败立即终止当前用例。
+---@param response FlyWowResult<any> 当前被测公开入口的返回值。
+---@return any value 成功载荷，包括合法 false。
+local function expect_success(response)
+    assert(type(response) == "table" and response.ok == true, response and response.code)
+    return response.value
+end
+
 --- 在当前 Lua State 创建并查询词库；同步、无 I/O、无 yield。
 ---@return boolean 所有创建、查询及 UTF-8 错误断言通过时为 true。
 local function verify_public_api()
-    local filter = assert(word_filter.create_filter(
+    local filter = expect_success(word_filter.create_filter(
     {
-        keywords = {"外挂", "bad"},
-        compact  = true,
+        keywords = {"外挂", "bad"}, -- 每个 worker 独立持有的测试词库。
+        compact  = true, -- 查询时忽略分隔符，原文跨度仍受限。
     }))
     for _ = 1, 100 do
-        assert(filter:contains("ＢＡＤ"), "全角 ASCII 应命中")
-        assert(filter:replace("测试外-挂") == "测试*", "compact 替换应覆盖原文分隔符")
-        local result, error_code = filter:find("\255")
-        assert(result == nil and error_code == "invalid_utf8", "非法 UTF-8 不应返回部分命中")
+        assert(expect_success(filter:contains("ＢＡＤ")), "全角 ASCII 应命中")
+        assert(expect_success(filter:replace("测试外-挂")) == "测试*", "compact 替换应覆盖原文分隔符")
+        local result = filter:find("\255")
+        assert(not result.ok and result.code == "invalid_utf8", "非法 UTF-8 不应返回部分命中")
     end
 
     -- __pairs 不能隐藏未知配置键，__index 提供的合法字段仍可用。
     local hidden_option_config = setmetatable({keywords = {"bad"}, unexpected = true}, {__pairs = function()
         return next, {}, nil
     end})
-    local hidden_option_filter, hidden_option_error = word_filter.create_filter(hidden_option_config)
-    assert(hidden_option_filter == nil and hidden_option_error == "invalid_options")
+    local hidden_option_filter = word_filter.create_filter(hidden_option_config)
+    assert(not hidden_option_filter.ok and hidden_option_filter.code == "invalid_options")
 
     -- 字段校验与构建复用同一个词库；第二次读取会返回不同的值。
     local keyword_reads = 0
@@ -45,22 +53,22 @@ local function verify_public_api()
             end
         end,
     })
-    local inherited_filter = assert(word_filter.create_filter(inherited_config))
-    assert(keyword_reads == 1 and inherited_filter:contains("bad"))
+    local inherited_filter = expect_success(word_filter.create_filter(inherited_config))
+    assert(keyword_reads == 1 and expect_success(inherited_filter:contains("bad")))
 
     -- 两种畸形词库都应在发布 userdata 前被拒绝。
-    local invalid_filter, invalid_keyword_code = word_filter.create_filter({keywords = {[2] = "bad"}})
-    assert(invalid_filter == nil and invalid_keyword_code == "invalid_keyword")
-    invalid_filter, invalid_keyword_code = word_filter.create_filter({keywords = {"bad", unexpected = true}})
-    assert(invalid_filter == nil and invalid_keyword_code == "invalid_keyword")
+    local invalid_filter = word_filter.create_filter({keywords = {[2] = "bad"}})
+    assert(not invalid_filter.ok and invalid_filter.code == "invalid_keyword")
+    invalid_filter = word_filter.create_filter({keywords = {"bad", unexpected = true}})
+    assert(not invalid_filter.ok and invalid_filter.code == "invalid_keyword")
 
     -- 查询失败与正常未命中必须可区分；首个命中之后仍要检查尾部 UTF-8。
-    local result, error_code = filter:find(123)
-    assert(result == nil and error_code == "invalid_text")
-    result, error_code = filter:contains("bad" .. string.char(255))
-    assert(result == nil and error_code == "invalid_utf8")
-    result, error_code = filter:contains(string.rep("bad", 4097))
-    assert(result == nil and error_code == "match_limit")
+    local result = filter:find(123)
+    assert(not result.ok and result.code == "invalid_text")
+    result = filter:contains("bad" .. string.char(255))
+    assert(not result.ok and result.code == "invalid_utf8")
+    result = filter:contains(string.rep("bad", 4097))
+    assert(not result.ok and result.code == "match_limit")
 
     -- 4097 条重复词产生相同跨度；257 bytes 的候选全部淘汰，不占命中额度。
     local repeated_keywords = {}
@@ -69,16 +77,16 @@ local function verify_public_api()
     end
 
     -- 使用同一份词库验证 256 bytes 上限两侧的可观察行为。
-    local compact_filter = assert(word_filter.create_filter(
+    local compact_filter = expect_success(word_filter.create_filter(
     {
         keywords = repeated_keywords, -- 重复词保留独立 ID，分别计数。
         compact = true, -- 允许跨空格匹配，但仍检查原文跨度。
     }))
     local over_span = "a" .. string.rep(" ", 255) .. "b"
-    assert(#assert(compact_filter:find(over_span)) == 0)
-    assert(compact_filter:contains(over_span) == false)
-    result, error_code = compact_filter:find("a" .. string.rep(" ", 254) .. "b")
-    assert(result == nil and error_code == "match_limit")
+    assert(#expect_success(compact_filter:find(over_span)) == 0)
+    assert(expect_success(compact_filter:contains(over_span)) == false)
+    result = compact_filter:find("a" .. string.rep(" ", 254) .. "b")
+    assert(not result.ok and result.code == "match_limit")
 
     -- 查询断言结束后触发一次完整 GC，验证短期 Native 词库可由 userdata 回收。
     collectgarbage("collect")
@@ -92,7 +100,7 @@ skynet.start(function()
         --- session/source 由 Skynet 提供，仅用于测试消息分发，不保存跨调用状态。
         ---@param session integer
         ---@param source integer 调用方 Service handle
-        ---@param command flywow_word_filter_test_command
+        ---@param command FlyWowWordFilterTestCommand
         skynet.dispatch("lua", function(session, source, command)
             assert(command == TEST_COMMAND)
             skynet.retpack(verify_public_api())

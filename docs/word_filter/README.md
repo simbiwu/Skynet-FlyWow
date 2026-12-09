@@ -29,6 +29,7 @@ ctest --test-dir build/cmake/word_filter --output-on-failure
 
 ~~~lua
 -- lua_path 追加：
+-- ./third_party/skynet-flywow/common/lualib/?.lua;
 -- ./third_party/skynet-flywow/word_filter/lualib/?.lua;
 -- lua_cpath 追加：
 -- ./third_party/skynet-flywow/build/native/?.so;
@@ -43,18 +44,15 @@ Wrapper flywow_word_filter.lua 加载 flywow_word_filter_native.so。
 
 ~~~lua
 local word_filter = require "flywow_word_filter"
-local filter, err = word_filter.create_filter(
-{
-    file    = "config/word_filter.txt",
-    compact  = false,
-})
-assert(filter, err)
-
-local matched, find_error = filter:contains("这里有外挂")
-assert(matched ~= nil, find_error)
-local output, replace_error = filter:replace("这里有外挂", "*")
-assert(output, replace_error)
-assert(output == "这里有*")
+local created = word_filter.create_filter({file = "config/word_filter.txt", compact = false})
+assert(created.ok, created.code)
+local filter = created.value -- 当前 Service 复用此对象，避免按消息建库。
+local checked = filter:contains("这里有外挂")
+assert(checked.ok, checked.code)
+assert(checked.value == true)
+local replaced = filter:replace("这里有外挂", "*")
+assert(replaced.ok, replaced.code)
+assert(replaced.value == "这里有*")
 ~~~
 
 以上示例只演示调用。业务自行决定命中后的拒绝、替换及错误处理。
@@ -65,15 +63,15 @@ assert(output == "这里有*")
 
 ## API 与参数
 
-- create_filter({keywords=连续字符串数组, compact=false})：返回 filter 或 nil,error。
+- create_filter({keywords=连续字符串数组, compact=false})：返回 FlyWowResult<FlyWowWordFilter>。
   也可使用 `create_filter({file="词库路径", compact=false})`；路径含 NUL 时返回 `invalid_options`。`keywords` 与 `file` 不能同时提供。
   关键词 ID 为词库数组的 1-based 索引。空词库（含零字节文件）合法；空关键词非法；
   重复词保留各自 ID。未知原始键会被拒绝，已知字段按 Lua 索引语义各读取一次。
-- filter:find(text)：返回命中数组或 nil,error。每项 keyword_id、offset、length；
+- filter:find(text)：返回 FlyWowResult<FlyWowWordFilterMatch[]>。每项 keyword_id、offset、length；
   offset 为原文 1-based byte 索引，length 为原文字节数。返回全部重叠项，
   按 offset、keyword_id 排序。
-- filter:contains(text)：返回 true/false 或 nil,error，限制与 find 相同。
-- filter:replace(text, replacement="*")：返回新字符串或 nil,error；
+- filter:contains(text)：返回 FlyWowResult<boolean>；成功 value 为 true/false，限制与 find 相同。
+- filter:replace(text, replacement="*")：返回 FlyWowResult<string>；成功 value 为新字符串；
   重叠命中合并，每个合并区间替换一次，相邻但不重叠区间分别替换。
   replacement 允许空串，必须为合法 UTF-8、最多 256 bytes。
 
@@ -93,8 +91,8 @@ compact=true 复用旧算法，删除空白/控制字符、ASCII 标点及常见
 每次文本最多 65536 bytes、命中最多 4096 项；超限失败，不截断。
 错误码：invalid_options、invalid_keyword、invalid_text、invalid_utf8、
 invalid_replacement、dictionary_io、dictionary_limit、text_limit、match_limit、
-internal_error。直接调用 Native 时，无效或已释放的 userdata 由 LuaBinding 返回 INVALID_ARGUMENT。
-业务不得把 nil,error 当作“无命中”。
+internal_error。直接调用 Native 时，无效或已释放的 userdata 返回 ok=false、code=INVALID_ARGUMENT。
+业务先判断 result.ok，失败读取 result.code，成功读取 result.value；false 是合法成功载荷。
 
 ## 源码阅读与算法边界
 
@@ -115,7 +113,7 @@ AC 自动机按完整 Unicode 码点建立 trie，build 用 BFS 建立 fail 链�
 词库构建完成后只读。每次 find 使用独立的 Lua userdata 持有 Native 命中缓冲，
 避免建表触发的 GC 回调重入时覆盖外层结果，也避免 Lua longjmp 越过栈上 C++ 容器的析构。
 contains 只计数。Lua 原文和词条仅在同步扫描或建库时借用，核心不保存字符串视图。
-公开 Lua 入口沿用 Lua 调用习惯，返回结果或 nil,error。Native 查询不 yield；
+公开 Wrapper、Native 模块函数及 userdata 方法统一返回一个 FlyWowResult，不再公开 nil,error。Native 查询不 yield；
 create_filter 的配置字段可通过 __index 提供，元方法行为由宿主决定。
 
 ## 验证与兼容
@@ -128,3 +126,16 @@ loader 和 Skynet C 模块来自 SKYNET_ROOT，WordFilter 动态库来自当前 
 已有 Skynet 可执行文件时 CTest 自动运行此项；没有时该集成边界未验证。
 模块不承诺现有 FCLib C++ API 兼容；宿主通过 FlyWow Lua 入口接入。
 尚未验证正式聊天流量、真实大词库容量及 Windows Native 构建。
+
+## 本轮性能整改与兼容迁移
+
+查询位置数组按原文字节数一次预留容量，避免逐项增长；中文和 compact 文本会有容量余量。
+find 在 Native Match 数组中按 offset、keyword_id 排序，再在 Binding 作用域结束后创建预分配的 Lua 结果表。
+replace 在 Native 中排序、合并重叠区间并直接生成字符串，无命中直接返回原 Lua 字符串；不再调用 Lua find 或创建片段表。
+contains 仍完整校验 UTF-8、统计命中并报告 match_limit，不提前返回。
+每次调用独占临时缓冲；准备阶段通过既有 Binding 将缓冲 userdata 压栈；Binding 析构后由 Lua 栈保活缓冲并直接导出，不增加 OOM 专用保护或负返回值协议。
+
+旧 API 的 nil,error 已移除。create_filter 成功从 result.value 取过滤器；对象 find/contains/replace 和 Native 入口也统一检查 ok。
+错误码保持既有语义；Native 意外异常统一使用 internal_error。Native replace 接收 owner、text、replacement 三个显式参数，Wrapper 提供默认星号。
+common/lualib 必须在 lua_path 中。Wrapper、Native 和所有消费者应共同升级并重启使用该 DSO 的进程；本轮不承诺 Native 在线热替换。
+词库结构及容量合同保持不变，未引入共享词库、缓存或专用过滤 Service；未测量吞吐或延迟。

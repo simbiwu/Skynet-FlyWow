@@ -3,8 +3,8 @@
 --- Native 来源 word_filter/native/；构建：bash scripts/build_flywow.sh SKYNET_ROOT word_filter。
 --- package.path 加载本文件，package.cpath 加载 build/native/flywow_word_filter_native.so。
 local word_filter_native = require "flywow_word_filter_native"
+local result = require "flywow_result"
 
-local MAX_REPLACEMENT_BYTES     = 256
 local MAX_DICTIONARY_FILE_BYTES = 2097152
 local M = {}
 
@@ -35,33 +35,21 @@ local M = {}
 local Filter = {}
 Filter.__index = Filter
 
---- 将 Native 查询或构建失败转换成 WordFilter 对外返回的错误码。
----@param native_error table Native 返回的诊断表；code 由 LuaBinding 或 WordFilter 写入。
----@return FlyWowWordFilterError error_code 调用方可直接判断的错误码。
-local function native_error_code(native_error)
-    local code = native_error.code -- Native 的机器错误码，供 Lua API 调用者判断失败原因。
-    if code == "INTERNAL_ERROR" then
-        return "internal_error"
-    end
-    return code
-end
-
 --- 从内存数组或 UTF-8 外部文本文件创建只读词库；文件每行一个词，空行忽略。
 --- 统一做 ASCII 小写、全角 ASCII 折叠和开头 BOM 去除。
 --- 原词库在成功创建后可由宿主修改，不影响此对象；更新词库需创建新对象。
---- 容量和编码错误返回 nil,error；Lua 分配错误仍遵循 Lua 自身异常语义。
+--- 容量和编码失败返回 FlyWowResult；Lua 分配错误仍遵循 Lua 自身异常语义。
 ---@param word_filter_config FlyWowWordFilterConfig 宿主提供的词库来源；从 keywords 数组或 file 路径读取，并按 compact 选项构建 Native 词库。
----@return FlyWowWordFilter? 成功时返回持有只读词库的 Filter 对象。
----@return FlyWowWordFilterError? 选项、词库、文件或容量不合法时返回稳定错误码。
+---@return FlyWowResult<FlyWowWordFilter> result 成功载荷为只读过滤器；失败包含稳定 code。
 function M.create_filter(word_filter_config)
     if type(word_filter_config) ~= "table" then
-        return nil, "invalid_options"
+        return result.failure("invalid_options")
     end
 
     -- 用原始键检查选项，避免 __pairs 隐藏未支持的字段。
     for key in next, word_filter_config do
         if key ~= "keywords" and key ~= "file" and key ~= "compact" then
-            return nil, "invalid_options"
+            return result.failure("invalid_options")
         end
     end
 
@@ -73,25 +61,25 @@ function M.create_filter(word_filter_config)
         or (dictionary_path ~= nil and (type(dictionary_path) ~= "string" or dictionary_path:find("\0", 1, true)))
         or (compact ~= nil and type(compact) ~= "boolean")
         or (keywords == nil) == (dictionary_path == nil) then
-        return nil, "invalid_options"
+        return result.failure("invalid_options")
     end
 
     -- 文件词库转换为内存数组，与直接传入的数组共用 Native 构建。
     if dictionary_path ~= nil then
         local file = io.open(dictionary_path, "rb") -- 当前函数负责读取并关闭的文件。
         if not file then
-            return nil, "dictionary_io"
+            return result.failure("dictionary_io")
         end
         -- 定长读取在正常 EOF 返回 nil，在 I/O 失败时另外返回诊断。
         local content, read_error = file:read(MAX_DICTIONARY_FILE_BYTES + 1)
         local close_ok = file:close() -- 关闭失败仍按词库 I/O 故障处理。
         if read_error or not close_ok then
-            return nil, "dictionary_io"
+            return result.failure("dictionary_io")
         end
         -- 零字节文件和仅含空行的文件都生成空词库。
         content = content or ""
         if #content > MAX_DICTIONARY_FILE_BYTES then
-            return nil, "dictionary_limit"
+            return result.failure("dictionary_limit")
         end
         keywords = {}
         -- 直接匹配非空行，既能读取无换行的末行，也无需复制整份文件补换行。
@@ -106,89 +94,46 @@ function M.create_filter(word_filter_config)
     end
 
     -- Native 校验词库原始键和每项字符串。构建成功后，输入数组不再参与查询。
-    local native_handle, native_error = word_filter_native.create_filter(keywords, compact == true)
-    if not native_handle then
-        return nil, native_error_code(native_error)
+    local created = word_filter_native.create_filter(keywords, compact == true) -- Native 已使用统一结果合同。
+    if not created.ok then
+        return created
     end
 
-    return setmetatable(
+    return result.success(setmetatable(
     {
-        native_handle = native_handle, -- 当前 Filter 持有的只读词库，由 userdata 回收释放。
-    }, Filter)
+        native_handle = created.value, -- 当前 Filter 持有的只读词库，由 userdata 回收释放。
+    }, Filter))
 end
 
 --- 返回全部命中，包括重叠项；按原文 byte 起点、词库 ID 排序，结果归调用者所有。
---- 文本最多 65536 bytes、命中最多 4096 项；错误返回 nil,error，不返回部分结果。
+--- 文本最多 65536 bytes、命中最多 4096 项；失败返回 FlyWowResult，不返回部分结果。
 ---@param text string 原文，允许内嵌 NUL；不能包含非法 UTF-8
----@return FlyWowWordFilterMatch[]? 成功时返回按原文 byte 起点和 keyword_id 排序的全部命中；未命中返回空数组。
----@return FlyWowWordFilterError? 非法 UTF-8、输入过长或结果超限时返回稳定错误码。
+---@return FlyWowResult<FlyWowWordFilterMatch[]> result 成功载荷为已排序命中数组；失败不返回部分结果。
 function Filter:find(text)
-    local matches, native_error = word_filter_native.find(self.native_handle, text)
-    if not matches then
-        return nil, native_error_code(native_error)
-    end
-
-    -- Native 返回全部命中但不保证顺序；按公开合同排序后再交给调用方。
-    table.sort(matches, function(left, right)
-        if left.offset ~= right.offset then
-            return left.offset < right.offset
-        end
-        return left.keyword_id < right.keyword_id
-    end)
-    return matches
+    return word_filter_native.find(self.native_handle, text)
 end
 
---- 检测是否命中；false 只表示未命中，nil,error 表示失败，业务必须区分。
+--- 检测是否命中；成功载荷 false 只表示未命中，ok=false 表示失败，业务必须区分。
 --- 校验完整文本并统计有效命中，不构造或排序命中数组。
 ---@param text string 待检查的 UTF-8 原文；允许内嵌 NUL，长度和编码限制与 find 相同。
----@return boolean? 成功时 true 表示至少命中一项，false 是正常的未命中结果。
----@return FlyWowWordFilterError? 输入或命中数量超限时返回稳定错误码，不能把 nil 当作未命中。
+---@return FlyWowResult<boolean> result 成功 value 为命中与否，失败用 ok=false 和 code 表示。
 function Filter:contains(text)
-    -- Native 成功时返回布尔值，nil 才表示输入或查询失败。
-    local matched, native_error = word_filter_native.contains(self.native_handle, text)
-    if matched == nil then
-        return nil, native_error_code(native_error)
-    end
-    return matched
+    return word_filter_native.contains(self.native_handle, text)
 end
 
 --- 合并重叠命中后，每个合并区间替换一次；原文保持不变，新文本归调用者所有。
---- 默认 replacement="*"；相邻但不重叠的命中分别替换，错误返回 nil,error。
+--- 默认 replacement="*"；相邻但不重叠的命中分别替换，失败返回 FlyWowResult。
 ---@param text string 需要过滤的 UTF-8 原文；允许内嵌 NUL，长度和编码限制与 find 相同。
 ---@param replacement? string 每个合并命中区间写入的替换文本；缺省为星号，允许空串，最多 256 bytes。
----@return string? 成功时返回新字符串；原文不变。
----@return FlyWowWordFilterError? 原文、替换文本或命中容量不合法时返回稳定错误码。
+---@return FlyWowResult<string> result 成功 value 为替换结果，失败包含稳定 code。
 function Filter:replace(text, replacement)
     if replacement == nil then
         replacement = "*"
     end
-    if type(replacement) ~= "string" or #replacement > MAX_REPLACEMENT_BYTES
-        or not utf8.len(replacement) then
-        return nil, "invalid_replacement"
-    end
 
-    -- 替换文本已校验；再取得完整命中，查询失败时不生成部分过滤结果。
-    local matches, error_code = self:find(text)
-    if not matches then
-        return nil, error_code
-    end
-
-    -- find 已按起点排序。首次遇到一个区间就写出前面的原文和替换文本，之后只扩展覆盖终点。
-    local parts = {}            -- 按原文顺序积累保留片段和替换文本，最后一次拼接。
-    local covered_end_byte = 0  -- 已处理命中覆盖的最远原文 byte，0 表示尚无命中。
-    for _, match in ipairs(matches) do
-        local match_start_byte = match.offset -- find 返回的 1-based 原文起点。
-        local match_end_byte = match_start_byte + match.length - 1 -- length 是原文跨度，换算成闭区间终点。
-        if match_start_byte > covered_end_byte then
-            parts[#parts + 1] = text:sub(covered_end_byte + 1, match_start_byte - 1)
-            parts[#parts + 1] = replacement
-        end
-        covered_end_byte = math.max(covered_end_byte, match_end_byte)
-    end
-
-    -- 最后一个命中之后的原文仍需输出；无命中时从第 1 byte 保留整个原文。
-    parts[#parts + 1] = text:sub(covered_end_byte + 1)
-    return table.concat(parts)
+    -- replacement 的类型、长度和 UTF-8 由 Native 唯一边界校验。
+    -- Native 直接排序、合并并生成字符串，不再创建 Lua 命中数组或片段表。
+    return word_filter_native.replace(self.native_handle, text, replacement)
 end
 
 return M

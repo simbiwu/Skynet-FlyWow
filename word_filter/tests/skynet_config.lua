@@ -14,7 +14,7 @@ luaservice = "./word_filter/tests/?.lua;$FLYWOW_WORD_FILTER_SKYNET_ROOT/service/
 --- 普通 Lua 搜索路径包含 Skynet 和 WordFilter Wrapper；不引入其它业务模块。
 lua_path = "$FLYWOW_WORD_FILTER_SKYNET_ROOT/lualib/?.lua;"
     .. "$FLYWOW_WORD_FILTER_SKYNET_ROOT/lualib/?/init.lua;"
-    .. "./word_filter/lualib/?.lua"
+    .. "./common/lualib/?.lua;./word_filter/lualib/?.lua"
 
 --- require 的 Lua Native Binding 与 Skynet 原生 Service 使用不同搜索字段。
 lua_cpath = "$FLYWOW_WORD_FILTER_SKYNET_ROOT/luaclib/?.so;$FLYWOW_WORD_FILTER_NATIVE_DIR/?.so"
