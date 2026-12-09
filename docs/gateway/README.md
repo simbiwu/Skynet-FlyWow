@@ -2,6 +2,7 @@
 
 ## 文档入口
 
+- 逐节源码讲解进度与反馈：[源码讲解记录](源码讲解记录.md)
 - 第一次接入：接入指南.md
 - 源码实战教程：[从零掌握 FlyWow Gateway](../../gateway/sample/从零掌握gateway.md)
 - 配置复制起点：flywow_gateway_config.example.lua
@@ -15,7 +16,7 @@ Gateway 不保存业务请求，不创建 pending，不生成 route_token，不�
 
 ## 模块入口
 
-宿主启动 `flywow_gateway` Listener。Listener 持有监听 Socket 和实例接纳配额，创建 `flywow_gateway_worker` 并分配连接。每个 Worker 独占自己的连接索引、协议编解码与超时堆。
+宿主启动 `flywow_gateway` 并保存其 Gateway handle。该入口持有监听 Socket、连接到 Worker 的路由和实例接纳配额，创建 `flywow_gateway_worker` 并分配连接。每个 Worker 独占自己的连接索引、协议编解码与超时堆。
 
 `gateway/service/` 提供 Service 启动入口。`gateway/lualib/` 提供 `flywow_gateway_config`、`flywow_gateway_handshake`、`flywow_gateway_codec` 等普通 Lua 模块。协议 Registry 由宿主的 Proto 源生成。
 
@@ -50,13 +51,13 @@ handler Service 接收 send_data：
         data = {...},
     }
 
-入站 `send_data` 由持有连接的 Worker 发出。Handler 在 Skynet 分派参数中取得来源 Worker 的 handle，在消息中取得 `gateway_epoch` 和 `connection_id`。跨业务 Service 异步处理或后续主动推送时，宿主负责保留能定位该 Worker 的路由信息。
+入站 `send_data` 由持有连接的 Worker 直接发出。Handler 使用消息中的 `gateway_epoch` 和 `connection_id` 标识连接；所有定向回复、主动 Push、广播和关闭都交给启动时保存的 Gateway handle。连接到 Worker 的路由由 Gateway 在接纳时登记、释放时删除，宿主无需保存 `source`。
 
 | 操作 | 消息 | 目标 | 连接身份 |
 | --- | --- | --- | --- |
-| 定向回复或推送 | `send_data` | 持有连接的 Worker | 原 `gateway_epoch` 和正 `connection_id` |
-| 实例内广播 | `send_data` | Listener | 当前 `gateway_epoch` 和 `connection_id = 0` |
-| 主动关闭 | `close` | 持有连接的 Worker | 原 `gateway_epoch` 和正 `connection_id` |
+| 定向回复或推送 | `send_data` | Gateway handle | 原 `gateway_epoch` 和正 `connection_id` |
+| 实例内广播 | `send_data` | Gateway handle | 当前 `gateway_epoch` 和 `connection_id = 0` |
+| 主动关闭 | `close` | Gateway handle | 原 `gateway_epoch` 和正 `connection_id` |
 
 `send_data` 的 `command_id` 与 `data` 决定出站消息类型与内容。`close` 只带实例身份和连接编号。Worker 摘除连接后异步发送 `gateway_disconnect`，同样只携带这两个字段。Handler 应允许从未完成握手或从未发过请求的连接断开。
 
@@ -126,3 +127,7 @@ connection_id=0 的广播只作用于当前 Gateway 实例。多 Gateway 节点�
 当前课程协议版本为4：Gateway不读取、生成或回传request_id。定向Push通过正connection_id投递，0广播；两者都必须匹配当前gateway_epoch与ready连接。业务需要的序号/幂等/关联保留在data中，由宿主负责。
 
 当前多 Worker 版本的本地接入与故障观察步骤见[源码实战教程](../../gateway/sample/从零掌握gateway.md)。
+
+## 双向 Proxy 的接入
+
+内部 Service 之间按消息命令区分方向。使用同一 Proxy 接收 Worker 请求与远端 Battle 回包时，Worker 入站使用 `send_data`，Battle 回包可使用宿主定义的 `send_response`。Proxy 将回包以 `send_data` 提交给 Gateway handle，避免按发送方 handle 推断方向。内部命令调整需要 Proxy 与 Battle 调用方一起部署。

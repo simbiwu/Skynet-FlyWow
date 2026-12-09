@@ -1,4 +1,4 @@
---- Gateway 的 Listener Service。接收宿主的启动配置，创建 Worker 池并持有监听 fd。
+--- Gateway 对外入口 Service。接收宿主的启动配置，创建 Worker 池并持有监听 fd。
 --- 所有 Worker 初始化成功后才开始监听；停止时先关闭监听 fd，再通知 Worker 退出。
 local skynet = require "skynet"
 local flywow_result = require "flywow_result"
@@ -12,6 +12,7 @@ local module_state =
     listen_fd          = nil,        -- 监听 Socket fd；关闭后清空。
     next_connection_id = 0,          -- 单调递增连接标识；不复用为业务持久 ID。
     epoch              = nil,        -- 每次 Service 启动的新身份，隔离旧进程迟到响应。
+    connection_workers = {},         -- connection_id -> 接管连接的 Worker；接纳时登记，释放时删除。
     connection_count   = 0,          -- Listener 已占用的配额数，含待 Worker 接管及握手中的连接。
     worker_handles    = {}          -- 已就绪的 Worker handle；start 完成监听后交付，stop 取出并清空。
 }
@@ -83,6 +84,7 @@ local function on_accept(fd, peer)
         return
     end
 
+    -- 依据当前连接 fd 选择接管 Worker；路由在投递前建立。
     local worker_index = fd % module_state.gateway_config.worker_count + 1
     local worker_handle = module_state.worker_handles[worker_index]
 
@@ -91,26 +93,47 @@ local function on_accept(fd, peer)
     local connection_id = module_state.next_connection_id
 
     -- 投递前占用配额，等待 Worker 接管的连接也计入全局上限。
+    module_state.connection_workers[connection_id] = worker_handle
     module_state.connection_count = module_state.connection_count + 1
     skynet.send(worker_handle, "lua", "accept_client", fd, peer, connection_id)
 
 end
 
---- 响应广播消息，将同一条业务消息异步转发给本 Gateway 的所有 Worker。
----@param message GatewayOutboundMessage Handler 提交的广播，connection_id 为 0。
----@return nil 提交转发；实例已停止或消息属于旧实例时结束。
+--- 宿主统一向 Gateway 提交单播或广播；入口只定位 Worker，编码和网络写入由 Worker 完成。
+---@param message GatewayOutboundMessage 宿主提供的出站记录；正连接号定向发送，零号广播。
+---@return nil 异步转发；实例不匹配、已停止或连接已释放时忽略。
 function module_handler.on_send_data(message)
     if module_state.phase ~= "running" or message.gateway_epoch ~= module_state.epoch then
         return
     end
 
-    -- 定向消息由持有连接的 Worker 处理，Listener 只接收全局广播。
+    -- 接纳时已登记连接归属；未知连接不会触发其他 Worker 的编码或写入。
     if message.connection_id ~= 0 then
+        local worker_handle = module_state.connection_workers[message.connection_id] -- 该逻辑连接的唯一 Worker。
+        if worker_handle then
+            skynet.send(worker_handle, "lua", "send_data", message)
+        end
         return
     end
 
+    -- 广播交给全部 Worker，各自只写本地已就绪连接。
     for _, worker_handle in ipairs(module_state.worker_handles) do
         skynet.send(worker_handle, "lua", "send_data", message)
+    end
+end
+
+--- 宿主请求关闭一条连接时，由 Gateway 定位 owner 并转交 Worker 清理。
+---@param request GatewayCloseRequest 宿主沿用的实例身份与正连接编号。
+---@return nil 异步提交关闭；旧实例或未知连接直接忽略。
+function module_handler.on_close(request)
+    if module_state.phase ~= "running" or request.gateway_epoch ~= module_state.epoch then
+        return
+    end
+
+    -- 只有已接纳且尚未释放的连接有路由，零号不会匹配任何连接。
+    local worker_handle = module_state.connection_workers[request.connection_id] -- 目标连接的接管 Worker。
+    if worker_handle then
+        skynet.send(worker_handle, "lua", "close", request)
     end
 end
 
@@ -292,6 +315,7 @@ function module_handler.on_stop()
 
 
     -- 停止阶段会尽力关闭全部 fd；底层任一关闭失败都通过单一稳定错误返回。
+    module_state.connection_workers = {}
     module_state.phase = "stopped"
     if close_error_count > 0 then
         return flywow_result.failure(
@@ -311,8 +335,10 @@ end
 
 
 --- Worker 归还配额时更新 Listener 持有的接纳计数。
----@return nil 同步递减已占用的连接配额。
-function module_handler.on_connection_released()
+---@param connection_id integer Worker 首次摘除时归还的连接编号，用于删除其路由。
+---@return nil 删除连接路由并同步递减接纳配额。
+function module_handler.on_connection_released(connection_id)
+    module_state.connection_workers[connection_id] = nil
     module_state.connection_count = module_state.connection_count - 1
 end
 
@@ -321,6 +347,11 @@ skynet.start(function()
     skynet.dispatch("lua", function(session, _, command, argument)
         if command == "send_data" then
             module_handler.on_send_data(argument)
+            return
+        end
+
+        if command == "close" then
+            module_handler.on_close(argument)
             return
         end
 
@@ -335,7 +366,7 @@ skynet.start(function()
         end
 
         if command == "connection_released" then
-            module_handler.on_connection_released()
+            module_handler.on_connection_released(argument)
             return
         end
 

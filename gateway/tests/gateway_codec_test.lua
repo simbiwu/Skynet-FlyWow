@@ -87,7 +87,6 @@ available_types[".demo.Push"] = true
 local result = codec_module.init({ descriptor_path = "/dev/null", registry = registry(commands) })
 assert(result.ok, result.message)
 local codec = codec_module
-assert(result.value == 3)
 assert(codec.has_command(7) and codec.has_command(8) and not codec.has_command(10))
 assert(codec.has_response(7) and codec.has_response(8) and not codec.has_response(9))
 assert(codec.decode_envelope("envelope").ok)

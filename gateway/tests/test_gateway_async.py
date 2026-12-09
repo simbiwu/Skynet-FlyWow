@@ -21,7 +21,7 @@ class GatewayAsyncTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("GATEWAY_CODEC_UNIT_OK", result.stdout)
 
-    # 使用宿主固定版本解释器；必须显式注入，不猜测开发机路径。
+    # 使用宿主固定解释器加载 Gateway 与两个 Worker，验证直接入站和统一出站路由。
     def test_async_contract(self):
         lua = os.environ.get("SKYNET_LUA")
         if not lua:

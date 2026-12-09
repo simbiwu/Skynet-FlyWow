@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createConnection } from "node:net";
+import { pathToFileURL } from "node:url";
 import { connectGateway, HandshakeClient } from "../clients/h5/handshake.mjs";
 
 const host = "127.0.0.1";
@@ -104,8 +105,8 @@ async function* readFrames(socket) {
 }
 
 // 建立一个真实 TCP 连接。调用者可选择完成握手，或保留待握手状态做配额实验。
-async function openTcp(connections) {
-    const socket = createConnection({ host, port });
+async function openTcp(connections, targetPort = port) {
+    const socket = createConnection({ host, port: targetPort });
     connections.push(socket);
     // async iterator 会把 Socket 错误传给读帧方。此监听覆盖读帧前的事件空窗。
     socket.on("error", () => {});
@@ -137,11 +138,22 @@ async function handshake(connection) {
     }
 }
 
+// 测试与样例共用真实握手入口。失败时销毁本函数创建的连接，避免调用方拿不到句柄却遗留 Socket。
+export async function connectTcp(targetPort = port, connections = []) {
+    const connection = await openTcp(connections, targetPort);
+    try {
+        await handshake(connection);
+        return connection;
+    } catch (error) {
+        connection.socket.destroy();
+        throw error;
+    }
+}
+
 async function runTcp(mode) {
     const connections = [];
     try {
-        const a = await openTcp(connections);
-        await handshake(a);
+        const a = await connectTcp(port, connections);
         sendFrame(a, request(enter, 1));
         assert.deepEqual(decode(await receiveFrame(a)), [enter, 1]);
 
@@ -156,9 +168,8 @@ async function runTcp(mode) {
             assert(performance.now() - start >= 2500, "第二个连接应该等到握手超时才释放");
         }
 
-        // 定向回包和 Listener 广播异步到达，两条链路分别校验。
-        const b = await openTcp(connections);
-        await handshake(b);
+        // 定向回包和 Gateway 广播异步到达，两条链路分别校验。
+        const b = await connectTcp(port, connections);
         sendFrame(b, request(enter, 2));
         assert.deepEqual(decode(await receiveFrame(a)), [notice, 7]);
         const expectedB = new Map([[enter, 2], [notice, 7]]);
@@ -176,18 +187,21 @@ async function runTcp(mode) {
     }
 }
 
-const mode = process.argv[2] ?? "websocket";
-const timeout = setTimeout(() => {
-    console.error("等待实验消息超时，请核对 LAB_READY 和服务端连接日志");
-    process.exit(1);
-}, 15000);
-try {
-    if (mode === "websocket") {
-        await runWebSocket();
-    } else {
-        assert(mode === "tcp" || mode === "tcp-failures", "模式应为 websocket、tcp 或 tcp-failures");
-        await runTcp(mode);
+// 导入 connectTcp 做失败测试时不启动样例；只有显式运行此文件才进入 CLI。
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+    const mode = process.argv[2] ?? "websocket";
+    const timeout = setTimeout(() => {
+        console.error("等待实验消息超时，请核对 LAB_READY 和服务端连接日志");
+        process.exit(1);
+    }, 15000);
+    try {
+        if (mode === "websocket") {
+            await runWebSocket();
+        } else {
+            assert(mode === "tcp" || mode === "tcp-failures", "模式应为 websocket、tcp 或 tcp-failures");
+            await runTcp(mode);
+        }
+    } finally {
+        clearTimeout(timeout);
     }
-} finally {
-    clearTimeout(timeout);
 }

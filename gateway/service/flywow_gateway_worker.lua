@@ -14,7 +14,7 @@ local module_state =
     phase              = "created",  -- Worker 生命周期；created/running/stopping/stopped。
     gateway_config     = nil,        -- 通过 start 校验后的只读配置；由 start 一次写入，后续运行阶段读取。
 
-    listener_handle   = nil,          -- 本 Worker 的 Listener，接收配额归还通知。
+    gateway_handle   = nil,          -- 本 Worker 所属的 Gateway 入口，接收路由删除和配额归还通知。
 
     handshake_module = require "flywow_gateway_handshake", -- 本 Worker 的握手模块；start 设置密码实现和超时，接入时创建连接握手状态。
     codec_module     = require "flywow_gateway_codec",     -- 本 Worker 的编解码模块；start 加载协议定义，收发业务帧时复用。
@@ -442,7 +442,7 @@ end
 function module_handler.on_start(source, gateway_config, epoch)
     -- Listener 已规范化启动配置；此处保存 RPC 收到的本地副本供依赖初始化使用。
     module_state.gateway_config, module_state.epoch = gateway_config, epoch
-    module_state.listener_handle = source
+    module_state.gateway_handle = source
 
     -- 协议和握手依赖就绪后再配置 WebSocket 回调并发布运行状态。
     local start_result = initialize_worker()
@@ -466,10 +466,11 @@ function module_handler.on_accept_client(fd, peer, connection_id)
     -- Listener 停止接纳前已投递的 fd 仍归这个 Worker 处理。
     if module_state.phase ~= "running" then
         socket.close_fd(fd)
-        skynet.send(module_state.listener_handle, "lua", "connection_released")
+        skynet.send(module_state.gateway_handle, "lua", "connection_released", connection_id)
         return
     end
 
+    -- 为已接受的连接建立当前 Worker 独占的握手和传输记录。
     local handshake = module_state.handshake_module.accept() -- 新连接的握手状态及接纳起点。
     ---@type GatewayConnection
     local connection =

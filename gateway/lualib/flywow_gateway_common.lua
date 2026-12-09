@@ -39,7 +39,7 @@ function M.detach_connection(module_state, connection, reason)
     module_state.connections[connection.connection_id] = nil
     module_state.connections_by_fd[connection.fd] = nil
 
-    skynet.send(module_state.listener_handle, "lua", "connection_released")
+    skynet.send(module_state.gateway_handle, "lua", "connection_released", connection.connection_id)
 
     -- 连接身份已从 Gateway 索引移除后通知 handler，避免它继续把数据关联到已关闭连接。
     skynet.send(module_state.gateway_config.handler_service, "lua", "gateway_disconnect",

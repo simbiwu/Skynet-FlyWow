@@ -114,16 +114,10 @@ jobs:
           SKYNET_LUACLIB: ${{ github.workspace }}/host/server/third_party/skynet-flywow/build/native
           SKYNET_JEMALLOC: ${{ github.workspace }}/host/server/third_party/skynet/3rd/jemalloc/lib/libjemalloc.so.2
           LD_PRELOAD: ${{ github.workspace }}/host/server/third_party/skynet/3rd/jemalloc/lib/libjemalloc.so.2
-        run: python -m unittest gateway.tests.test_gateway_async gateway.tests.test_gateway_registry gateway.tests.test_gateway_handshake -v
+        run: python -m unittest discover -s gateway/tests -p 'test_*.py' -v
 
       - name: 运行独立 H5 Node SDK 测试
         run: node gateway/tests/gateway_handshake_sdk_test.mjs
 
-      - name: 运行 WebSocket Gateway Sample
-        run: bash gateway/sample/websocket/run.sh ../skynet
-
-      - name: 运行 TCP Protobuf Gateway Sample
-        run: bash gateway/sample/tcp_protobuf/run.sh ../skynet
-
-      - name: 运行 TCP Binary Gateway Sample
-        run: bash gateway/sample/tcp_binary/run.sh ../skynet
+      - name: 运行新版双 Worker WebSocket 与 TCP Sample
+        run: python gateway/tests/run_gateway_sample.py

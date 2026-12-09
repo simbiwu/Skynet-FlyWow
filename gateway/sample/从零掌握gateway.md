@@ -2,7 +2,7 @@
 
 玩家 A 和 B 进入同一个场景。每人只收到自己的入场回复，B 进入时两人都收到场景 7 的公告，B 离场后 A 继续请求。这个实验把连接归属、业务投递与广播的责任落到真实运行结果上。
 
-课程使用当前 WSL 工作区的 Gateway 源码，FlyWow 当前分支为 gateway-multi-worker，宿主为 main。需要 Linux、Python 3、Node.js 22、CMake、C++17、OpenSSL 3 开发包，以及宿主已经构建的 Skynet 和 lua-protobuf。基础版本沿用宿主固定的 Skynet v1.8.0 与其 Lua 5.4.7。所有业务文件集中在本目录。客户端使用 Node 同时观察 TCP 与 WebSocket，握手复用 H5 SDK。实验玩家编号只用于观察消息，不承担账号认证。
+课程使用当前 WSL 工作区的 Gateway 源码，FlyWow 当前分支为 main，宿主为 main。需要 Linux、Python 3、Node.js 22、CMake、C++17、OpenSSL 3 开发包，以及宿主已经构建的 Skynet 和 lua-protobuf。基础版本沿用宿主固定的 Skynet v1.8.0 与其 Lua 5.4.7。所有业务文件集中在本目录。客户端使用 Node 同时观察 TCP 与 WebSocket，握手复用 H5 SDK。实验玩家编号只用于观察消息，不承担账号认证。
 
 ## 第一阶段　建立空工程并生成协议
 
@@ -107,11 +107,11 @@ require "skynet.manager"
 
 local commands = require("world_registry").command_ids
 local handler_name = ".gateway_lab"
-local listener_handle -- 启动协程创建的唯一 Listener，Handler 用它发全实例公告。
+local gateway_handle -- 启动协程创建的Gateway 入口，Handler 用它提交回复、公告和关闭。
 local players = {} -- Handler 按逻辑连接编号登记的实验玩家，断开通知到达时删除。
 
 --- Worker 投递一条已解码的业务消息后，Handler 登记入场或请求关闭该玩家的连接。
----@param source integer Skynet 分发器提供的消息来源，用于把定向回复和关闭投回所属 Worker。
+---@param source integer Skynet 分发器提供的消息来源，仅在日志中观察分发 Worker；回复和关闭使用 gateway_handle。
 ---@param request table Worker 投递的记录，含实例身份、连接编号、命令编号和玩家请求数据。
 ---@return nil 异步提交入场回复、公告或离场关闭，非法实验身份直接忽略。
 local function on_request(source, request)
@@ -121,10 +121,10 @@ local function on_request(source, request)
     local gateway_epoch = request.gateway_epoch -- 原 Gateway 实例身份，回传给 Gateway 校验。
 
     if command_id == commands.ENTER_WORLD and (player_id == 1 or player_id == 2) then
-        -- 登记入场后，从原 Worker 向原连接返回业务结果。
+        -- 登记入场后，将结果交给 Gateway 按连接编号路由。
         players[connection_id] = player_id
         skynet.error("LAB_ENTER player=", player_id, " connection=", connection_id, " worker=", skynet.address(source))
-        skynet.send(source, "lua", "send_data",
+        skynet.send(gateway_handle, "lua", "send_data",
         {
             gateway_epoch = gateway_epoch, -- 沿用本次请求的实例身份。
             connection_id = connection_id, -- 单播只写这一条连接。
@@ -134,7 +134,7 @@ local function on_request(source, request)
 
         -- 玩家 2 入场时，由 Listener 把场景公告分发给整个 Worker 池。
         if player_id == 2 then
-            skynet.send(listener_handle, "lua", "send_data",
+            skynet.send(gateway_handle, "lua", "send_data",
             {
                 gateway_epoch = gateway_epoch, -- 限定公告的 Gateway 实例。
                 connection_id = 0, -- Listener 使用零号连接标识全实例广播。
@@ -143,8 +143,8 @@ local function on_request(source, request)
             })
         end
     elseif command_id == commands.LEAVE_WORLD and player_id ~= nil and players[connection_id] == player_id then
-        -- 只允许从已登记的连接发起自己的离场，Worker 负责最终摘除。
-        skynet.send(source, "lua", "close",
+        -- 只允许从已登记的连接发起自己的离场，Gateway 定位 Worker 后由其摘除。
+        skynet.send(gateway_handle, "lua", "close",
         {
             gateway_epoch = gateway_epoch, -- 用原请求身份拒绝旧实例消息。
             connection_id = connection_id, -- 只关闭发送本次离场请求的连接。
@@ -166,8 +166,8 @@ skynet.start(function()
     skynet.name(handler_name, skynet.self())
 
     -- start RPC 返回时才能确定 Worker 和监听端口是否已经就绪。
-    listener_handle = skynet.newservice("flywow_gateway")
-    local result = skynet.call(listener_handle, "lua", "start",
+    gateway_handle = skynet.newservice("flywow_gateway")
+    local result = skynet.call(gateway_handle, "lua", "start",
     {
         host                 = "127.0.0.1", -- 只开放本机实验端口。
         port                 = 19021, -- 两种传输轮流使用同一端口。
@@ -194,7 +194,7 @@ skynet.start(function()
 end)
 ~~~
 
-启动前先核对三份状态的归属。Handler 的 players 保存业务登记。Listener 保存 Worker 池、监听 fd、实例身份、连接编号分配器和全局配额。每个 Worker 的 Lua State 独占其连接、握手上下文、Codec 与超时堆。
+启动前先核对三份状态的归属。Handler 的 players 保存业务登记。Gateway 入口保存 Worker 池、监听 fd、实例身份、连接编号分配器、连接路由和全局配额。每个 Worker 的 Lua State 独占其连接、握手上下文、Codec 与超时堆。
 
 skynet.call 会等待启动回复并 yield 当前协程，其他 Service 可以继续调度。skynet.send 提交消息后继续执行，业务处理结果没有由 send 返回。多个 Worker 是多个 Service，Skynet 的 OS worker thread 可以调度不同 Service。单个 Service 内的 Lua 在 yield 点交错推进，同一连接的协程数量也不能用于推断线程数量。
 
@@ -214,6 +214,7 @@ cd "$SAMPLE" && "$SKYNET/skynet" skynet_config.lua
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createConnection } from "node:net";
+import { pathToFileURL } from "node:url";
 import { connectGateway, HandshakeClient } from "../clients/h5/handshake.mjs";
 
 const host = "127.0.0.1";
@@ -317,8 +318,8 @@ async function* readFrames(socket) {
 }
 
 // 建立一个真实 TCP 连接。调用者可选择完成握手，或保留待握手状态做配额实验。
-async function openTcp(connections) {
-    const socket = createConnection({ host, port });
+async function openTcp(connections, targetPort = port) {
+    const socket = createConnection({ host, port: targetPort });
     connections.push(socket);
     // async iterator 会把 Socket 错误传给读帧方。此监听覆盖读帧前的事件空窗。
     socket.on("error", () => {});
@@ -350,11 +351,22 @@ async function handshake(connection) {
     }
 }
 
+// 测试与样例共用真实握手入口。失败时销毁本函数创建的连接，避免调用方拿不到句柄却遗留 Socket。
+export async function connectTcp(targetPort = port, connections = []) {
+    const connection = await openTcp(connections, targetPort);
+    try {
+        await handshake(connection);
+        return connection;
+    } catch (error) {
+        connection.socket.destroy();
+        throw error;
+    }
+}
+
 async function runTcp(mode) {
     const connections = [];
     try {
-        const a = await openTcp(connections);
-        await handshake(a);
+        const a = await connectTcp(port, connections);
         sendFrame(a, request(enter, 1));
         assert.deepEqual(decode(await receiveFrame(a)), [enter, 1]);
 
@@ -369,9 +381,8 @@ async function runTcp(mode) {
             assert(performance.now() - start >= 2500, "第二个连接应该等到握手超时才释放");
         }
 
-        // 定向回包和 Listener 广播异步到达，两条链路分别校验。
-        const b = await openTcp(connections);
-        await handshake(b);
+        // 定向回包和 Gateway 广播异步到达，两条链路分别校验。
+        const b = await connectTcp(port, connections);
         sendFrame(b, request(enter, 2));
         assert.deepEqual(decode(await receiveFrame(a)), [notice, 7]);
         const expectedB = new Map([[enter, 2], [notice, 7]]);
@@ -389,20 +400,23 @@ async function runTcp(mode) {
     }
 }
 
-const mode = process.argv[2] ?? "websocket";
-const timeout = setTimeout(() => {
-    console.error("等待实验消息超时，请核对 LAB_READY 和服务端连接日志");
-    process.exit(1);
-}, 15000);
-try {
-    if (mode === "websocket") {
-        await runWebSocket();
-    } else {
-        assert(mode === "tcp" || mode === "tcp-failures", "模式应为 websocket、tcp 或 tcp-failures");
-        await runTcp(mode);
+// 导入 connectTcp 做失败测试时不启动样例；只有显式运行此文件才进入 CLI。
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+    const mode = process.argv[2] ?? "websocket";
+    const timeout = setTimeout(() => {
+        console.error("等待实验消息超时，请核对 LAB_READY 和服务端连接日志");
+        process.exit(1);
+    }, 15000);
+    try {
+        if (mode === "websocket") {
+            await runWebSocket();
+        } else {
+            assert(mode === "tcp" || mode === "tcp-failures", "模式应为 websocket、tcp 或 tcp-failures");
+            await runTcp(mode);
+        }
+    } finally {
+        clearTimeout(timeout);
     }
-} finally {
-    clearTimeout(timeout);
 }
 ~~~
 
@@ -420,10 +434,10 @@ node "$SAMPLE/client.mjs" websocket
 2. Worker 的 on_accept_client 建立本地连接状态。WebSocket 接入进入 gateway/lualib/flywow_ws_handler.lua，完整二进制消息回到 Worker 的 on_websocket_message。
 3. 未 ready 时进入 process_handshake。HELLO 67 字节、CHALLENGE 99 字节、PROOF 与 READY 各 33 字节。gateway/lualib/flywow_gateway_handshake.lua 驱动状态，Native 执行 P-256、HKDF 和 HMAC。SERVER_READY 提交写入后 Worker confirm，释放握手临时资源。客户端验证服务端证明后 Promise 完成，调用者恢复并发送业务。
 4. ready 后进入 Worker 的 dispatch_payload，Codec 解 Envelope、检查版本与命令、按 Registry 解 body，然后异步 send_data 给 Handler。Handler 的 source 是该 Worker handle。
-5. 回到 gateway_lab.lua 的 on_request。Handler 登记玩家，向 source 发正 connection_id 的 send_data。Worker 的 on_send_data 校验 epoch、连接与 ready，编码后写该连接。
-6. 同一次业务处理向 listener_handle 发 connection_id=0 的公告。Listener 的 on_send_data 遍历 Worker 池并异步转发，每个 Worker 编码一次，再写自己的就绪连接。两条路径独立推进，客户端按命令分别核对结果。
+5. 回到 gateway_lab.lua 的 on_request。Handler 登记玩家，向 gateway_handle 发正 connection_id 的 send_data。Gateway 从连接路由表定位 Worker，再异步转发。Worker 的 on_send_data 校验 epoch、连接与 ready，编码后写该连接。
+6. 同一次业务处理向 gateway_handle 发 connection_id=0 的公告。Listener 的 on_send_data 遍历 Worker 池并异步转发，每个 Worker 编码一次，再写自己的就绪连接。两条路径独立推进，客户端按命令分别核对结果。
 
-广播覆盖实例中所有 ready 连接。样例仅有同场景的两个玩家，场景成员筛选属于业务接入时需要定义的职责。gateway_epoch 区分 Listener 实例，connection_id 只在该实例内标识连接。业务转交其他 Service 时，需要把原 Worker 定位信息一起保留用于回复。
+广播覆盖实例中所有 ready 连接。样例仅有同场景的两个玩家，场景成员筛选属于业务接入时需要定义的职责。gateway_epoch 区分 Listener 实例，connection_id 只在该实例内标识连接。业务转交其他 Service 时，保留 gateway_epoch 和 connection_id；回包统一交给 Gateway handle，宿主无需保存来源 Worker。
 
 ## 第四阶段　TCP 分帧、离场和断开清理
 
@@ -442,7 +456,7 @@ node "$SAMPLE/client.mjs" tcp
 
 TCP 没有消息边界。客户端 sendFrame 添加 uint16 大端长度头，readFrames 累积 chunk 并按长度产出完整载荷。Worker 的 run_tcp_session 经 gateway/lualib/flywow_gateway_tcp.lua 读满帧，再回到同一握手或业务入口。网络分片与粘包不会改变业务消息边界，长度不含头，业务 Envelope 上限为 65535 字节。
 
-B 发送 LEAVE_WORLD 后，Handler 核对连接登记的玩家，再向原 Worker 发 close。Worker 的 on_close 调用 gateway_common.close_connection，detach_connection 先标记 closed、移除超时堆与连接索引、释放握手状态，再 send connection_released 给 Listener、send gateway_disconnect 给 Handler。随后关闭底层 Socket，关闭可能 yield。
+B 发送 LEAVE_WORLD 后，Handler 核对连接登记的玩家，再向 Gateway handle 发 close，由其定位 Worker。Worker 的 on_close 调用 gateway_common.close_connection，detach_connection 先标记 closed、移除超时堆与连接索引、释放握手状态，再携带 connection_id 发送 connection_released 给 Gateway 入口，删除路由并归还名额、send gateway_disconnect 给 Handler。随后关闭底层 Socket，关闭可能 yield。
 
 Handler 收到断开通知才删除自己的 players 项。握手中断开的连接也可能从未入场，删除空项仍成立。客户端等待 B 的 EOF，再让 A 完成一次入场请求，用两项观察一起验证关闭对象与剩余连接可用性。
 
@@ -464,14 +478,16 @@ node "$SAMPLE/client.mjs" tcp-failures
 
 先停止服务，把 gateway_lab.lua 的 registry_module 临时改为 missing_world_registry，再启动。Worker 的 initialize_worker 在 require 边界产生 GATEWAY_REGISTRY_LOAD_FAILED，Listener 的失败路径 stop_workers 回收本次创建的 Worker，宿主记录 LAB_START_FAILED 并退出。应看不到 LAB_READY。恢复 world_registry，重新启动并重复任意正常客户端实验。本次已实测这个启动故障，执行前恢复干净的客户端状态。
 
-阅读 Listener 的 on_stop。正式宿主通过 skynet.call(listener_handle, "lua", "stop") 等待停止结果，先关监听，再停止 Worker 并汇总 closed_connections。Worker 逐条摘除连接，关闭失败通过结果汇总。样例的前台 Ctrl+C 结束整个实验进程，正式宿主需要按自己的停机入口调用该 RPC 并检查 ok。
+阅读 Listener 的 on_stop。正式宿主通过 skynet.call(gateway_handle, "lua", "stop") 等待停止结果，先关监听，再停止 Worker 并汇总 closed_connections。Worker 逐条摘除连接，关闭失败通过结果汇总。样例的前台 Ctrl+C 结束整个实验进程，正式宿主需要按自己的停机入口调用该 RPC 并检查 ok。
 
 配置校验失败发生在启动前，可修正配置后在原 Listener 重试。进入启动阶段后的依赖或监听失败，重新创建 Listener。epoch 随新实例建立，旧实例的迟到出站消息在 Gateway 入口被忽略。
 
 ## 综合验收与维护
 
-完成后应能亲手从空目录创建这四个文件和协议产物，解释一次请求经过哪些 Service，以及回复为什么回原 Worker、公告为什么交 Listener。按 WebSocket、TCP、TCP 故障模式顺序重做，核对标记、Worker 地址、B 的 EOF、A 的继续收发以及超时连接的名额释放。
+完成后应能亲手从空目录创建这四个文件和协议产物，解释一次请求经过哪些 Service，以及回复如何经 Gateway 定位 Worker、公告如何分发给 Worker 池。按 WebSocket、TCP、TCP 故障模式顺序重做，核对标记、Worker 地址、B 的 EOF、A 的继续收发以及超时连接的名额释放。
 
 本次 WSL 实测已完成 Native Gateway 构建、协议生成、WebSocket 双 Worker 单播与广播、TCP 离场与剩余连接往返、全局配额拒绝和握手超时后再次接入。启动 Registry 缺失故障也已实测，stop RPC、Unity 客户端和压力性能仍需各自验证。性能数值不能由 Worker 数量直接推导。
 
 排查时先区分启动未 ready、握手未完成、业务未投递和出站未到达。对应查看 LAB_START_FAILED、Gateway 连接事件、LAB_ENTER 的 Worker 地址，以及客户端按命令校验的断言。使用连接编号关联同次运行的日志，跨重启同时核对实例身份。
+
+新版收发合同中，Worker 直投 Handler，所有出站命令都交 Gateway handle。维护者也可从任意目录运行 `python3 /absolute/path/to/flywow/gateway/tests/run_gateway_sample.py`，自动生成 Sample 协议并执行两种传输及配额／超时实验；依赖使用所在宿主的固定构建产物。

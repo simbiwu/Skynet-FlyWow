@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import { createECDH, randomBytes } from "node:crypto";
 import { HandshakeClient } from "../clients/h5/handshake.mjs";
-import { connectTcp } from "../sample/gateway_tcp_support.mjs";
+import { connectTcp } from "../sample/client.mjs";
 
 // 模拟服务端提供坏挑战、坏 READY 或 EOF，验证 connectTcp 拒绝后对端能立即观察到关闭。
 async function verifyFailure(mode)

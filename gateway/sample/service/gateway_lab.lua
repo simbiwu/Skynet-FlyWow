@@ -3,11 +3,11 @@ require "skynet.manager"
 
 local commands = require("world_registry").command_ids
 local handler_name = ".gateway_lab"
-local listener_handle -- 启动协程创建的唯一 Listener，Handler 用它发全实例公告。
+local gateway_handle -- 启动协程创建的Gateway 入口，Handler 用它提交回复、公告和关闭。
 local players = {} -- Handler 按逻辑连接编号登记的实验玩家，断开通知到达时删除。
 
 --- Worker 投递一条已解码的业务消息后，Handler 登记入场或请求关闭该玩家的连接。
----@param source integer Skynet 分发器提供的消息来源，用于把定向回复和关闭投回所属 Worker。
+---@param source integer Skynet 分发器提供的消息来源，仅在日志中观察分发 Worker；回复和关闭使用 gateway_handle。
 ---@param request table Worker 投递的记录，含实例身份、连接编号、命令编号和玩家请求数据。
 ---@return nil 异步提交入场回复、公告或离场关闭，非法实验身份直接忽略。
 local function on_request(source, request)
@@ -17,10 +17,10 @@ local function on_request(source, request)
     local gateway_epoch = request.gateway_epoch -- 原 Gateway 实例身份，回传给 Gateway 校验。
 
     if command_id == commands.ENTER_WORLD and (player_id == 1 or player_id == 2) then
-        -- 登记入场后，从原 Worker 向原连接返回业务结果。
+        -- 登记入场后，将结果交给 Gateway 按连接编号路由。
         players[connection_id] = player_id
         skynet.error("LAB_ENTER player=", player_id, " connection=", connection_id, " worker=", skynet.address(source))
-        skynet.send(source, "lua", "send_data",
+        skynet.send(gateway_handle, "lua", "send_data",
         {
             gateway_epoch = gateway_epoch, -- 沿用本次请求的实例身份。
             connection_id = connection_id, -- 单播只写这一条连接。
@@ -30,7 +30,7 @@ local function on_request(source, request)
 
         -- 玩家 2 入场时，由 Listener 把场景公告分发给整个 Worker 池。
         if player_id == 2 then
-            skynet.send(listener_handle, "lua", "send_data",
+            skynet.send(gateway_handle, "lua", "send_data",
             {
                 gateway_epoch = gateway_epoch, -- 限定公告的 Gateway 实例。
                 connection_id = 0, -- Listener 使用零号连接标识全实例广播。
@@ -39,8 +39,8 @@ local function on_request(source, request)
             })
         end
     elseif command_id == commands.LEAVE_WORLD and player_id ~= nil and players[connection_id] == player_id then
-        -- 只允许从已登记的连接发起自己的离场，Worker 负责最终摘除。
-        skynet.send(source, "lua", "close",
+        -- 只允许从已登记的连接发起自己的离场，Gateway 定位 Worker 后由其摘除。
+        skynet.send(gateway_handle, "lua", "close",
         {
             gateway_epoch = gateway_epoch, -- 用原请求身份拒绝旧实例消息。
             connection_id = connection_id, -- 只关闭发送本次离场请求的连接。
@@ -62,8 +62,8 @@ skynet.start(function()
     skynet.name(handler_name, skynet.self())
 
     -- start RPC 返回时才能确定 Worker 和监听端口是否已经就绪。
-    listener_handle = skynet.newservice("flywow_gateway")
-    local result = skynet.call(listener_handle, "lua", "start",
+    gateway_handle = skynet.newservice("flywow_gateway")
+    local result = skynet.call(gateway_handle, "lua", "start",
     {
         host                 = "127.0.0.1", -- 只开放本机实验端口。
         port                 = 19021, -- 两种传输轮流使用同一端口。
