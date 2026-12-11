@@ -1,4 +1,5 @@
 local skynet = require "skynet"
+local flywow_result = require "flywow_result"
 local socket = require "skynet.socket"
 local gateway_tcp = require "flywow_gateway_tcp"
 local websocket = require "http.websocket"
@@ -84,13 +85,18 @@ end
 --- 按连接的传输类型提交完整帧；TCP 模块添加长度头，WebSocket 使用二进制消息。
 ---@param connection GatewayConnection Worker 持有的连接，本函数读取 transport 和 fd。
 ---@param bytes string 完整握手消息或业务 Envelope 字节。
----@return boolean call_succeeded 底层写入是否正常返回。
----@return any write_result_or_error 原生返回值或异常诊断；false 表示写入被拒绝。
+---@return FlyWowResult<nil> result 底层接受写入时成功；拒绝或异常返回 TRANSPORT_WRITE_FAILED。
 function M.write_frame(connection, bytes)
+    local ok, accepted
     if connection.transport == "tcp" then
         return gateway_tcp.write_frame(connection, bytes)
+    else
+        ok, accepted = pcall(websocket.write, connection.fd, bytes, "binary")
     end
-
-    return pcall(websocket.write, connection.fd, bytes, "binary")
+    if not ok or accepted == false then
+        return flywow_result.failure("TRANSPORT_WRITE_FAILED",
+            ok and "transport rejected frame" or tostring(accepted))
+    end
+    return flywow_result.success()
 end
 return M

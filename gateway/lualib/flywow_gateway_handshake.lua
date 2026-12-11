@@ -1,7 +1,7 @@
 --- 职责：管理 Gateway 连接的 P-256 挑战握手状态和绝对期限。
 --- 边界：FlyWow Gateway Runtime Module；不写 Socket、不创建 Service/协程、不处理业务消息。
 --- 生命周期：总连接配额归 Gateway；Gateway connection record 为每条连接保存 HandshakeContext 表，本模块通过该表追踪握手阶段并引用对应 Native 密码 userdata。
---- 失败：可预期失败返回 FlyWowResult；Native Lua Binding 的 nil/error record 在本模块转换为稳定结果。
+--- 失败：可预期失败返回 FlyWowResult；Native Lua Binding 的 FlyWowResult 在本模块转换为稳定结果。
 local flywow_result = require "flywow_result"
 
 local CLIENT_HELLO_SIZE = 67 -- 类型、版本与非压缩 P-256 公钥组成的完整 HELLO。
@@ -143,11 +143,12 @@ function M.receive(context, bytes)
             )
         end
 
-        -- 固定 Binding 成功返回 userdata 和挑战，普通失败返回 nil 与错误记录；意外异常由会话边界处理。
-        local crypto_context, challenge_or_error = module_state.crypto_module.create_context(bytes) -- 密码对象及挑战；失败时第二项是 Native 诊断。
+        -- 固定 Native 接口返回结果表，成功载荷包含 context/challenge；意外异常由会话边界处理。
+        local created = module_state.crypto_module.create_context(bytes)
+        local crypto_context = created.ok and created.value.context -- 密码对象及挑战；失败时第二项是 Native 诊断。
         if not crypto_context then
             M.close(context)
-            local native_error = challenge_or_error -- Binding 返回的 code/message；保留给 Gateway 记录实际失败原因。
+            local native_error = created -- Native 结果的 code/message；保留给 Gateway 记录实际失败原因。
             return flywow_result.failure(
                 "HANDSHAKE_CRYPTO",
                 "Native failed to create the challenge",
@@ -163,14 +164,16 @@ function M.receive(context, bytes)
         context.phase = "proof"
         return flywow_result.success(
         {
-            response_bytes = challenge_or_error, -- 发送给客户端的 SERVER_CHALLENGE bytes。
+            response_bytes = created.value.challenge, -- 发送给客户端的 SERVER_CHALLENGE bytes。
             needs_confirmation = false, -- challenge 后仍等待 CLIENT_PROOF，尚不能开放业务。
         })
     end
 
     -- proof 阶段校验客户端 HMAC；成功只生成 READY，Socket 写入仍由 Gateway 决定。
     if context.phase == "proof" then
-        local ready_bytes, native_error = context.crypto_context:verify(bytes) -- 完整 SERVER_READY；失败时第二项为 Native 的 code/message。
+        local verified = context.crypto_context:verify(bytes)
+        local ready_bytes = verified.value
+        local native_error = verified -- 完整 SERVER_READY；失败时第二项为 Native 的 code/message。
         if not ready_bytes then
             ---@cast native_error table
             M.close(context)

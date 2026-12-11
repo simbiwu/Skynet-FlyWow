@@ -36,3 +36,9 @@ target_sources(flywow_logger PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../common/n
 target_sources(flywow_logger_probe_native PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../common/native/skynet_allocator.cpp")
 set_property(TARGET flywow_logger_probe_native APPEND_STRING PROPERTY LINK_FLAGS " -Wl,-Bsymbolic-functions")
 set_property(TARGET flywow_logger APPEND_STRING PROPERTY LINK_FLAGS " -Wl,-Bsymbolic-functions")
+
+# 固定使用 Skynet 自带 Lua；适配器回归随 Logger 的 CTest 门禁执行。
+add_test(NAME flywow_logger_adapter
+    COMMAND "${SKYNET_ROOT}/3rd/lua/lua"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tests/adapter_test.lua"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../..")

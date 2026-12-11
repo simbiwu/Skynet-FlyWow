@@ -4,6 +4,7 @@
 // 生命周期与所有权：path_ 是构造时解析出的绝对路径，file_ 由本对象打开并由本对象关闭。
 // 明确不负责的事情：不创建线程、不清理旧文件、不发送 Skynet 消息、不改变系统时钟。
 #include "log_sink.h"
+#include "log_limits.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -18,7 +19,6 @@ namespace flywow_logger
 {
 namespace
 {
-constexpr std::size_t kMaxTextSize = 8192;
 constexpr std::size_t kFileBufferSize = 64 * 1024;
 
 // 按路径的每一级递归创建目录。
@@ -53,9 +53,9 @@ void createDirectory(const std::string& path)
 
 // 把一条日志限制为单行，防止正文中的换行伪造后续日志头。
 // 控制字符替换为 '?'，换行和回车保留为可读转义；最多处理 8 KiB。
-std::string singleLine(const std::string& text)
+std::string singleLine(std::string_view text)
 {
-    const std::size_t size = std::min(text.size(), kMaxTextSize);
+    const std::size_t size = std::min(text.size(), kMaxMessageSize);
     std::string result;
     result.reserve(size + 32);
 
@@ -148,7 +148,12 @@ LogSink::~LogSink()
 // 打开失败不会立即循环重试，而是由 reportFailure 限制为最多每秒一次。
 bool LogSink::open_day(std::chrono::system_clock::time_point now)
 {
-    const std::string date = localDay(now);
+    return open_date(localDay(now));
+}
+
+// 日期由同次时间转换产生；日期文件与行时间戳保持一致。
+bool LogSink::open_date(const std::string& date)
+{
     if (date.empty())
     {
         return false;
@@ -227,14 +232,9 @@ bool LogSink::flush()
 
 // 写入一行完整日志。
 // now 注入是为了测试跨天切换；生产默认使用调用点提供的系统时间。
-bool LogSink::write(int level, const std::string& source, const std::string& text,
+bool LogSink::write(int level, std::string_view source, std::string_view text,
                     std::chrono::system_clock::time_point now)
 {
-    if (!open_day(now))
-    {
-        return false;
-    }
-
     const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
         now.time_since_epoch()).count();
     const time_t seconds = static_cast<time_t>(milliseconds / 1000);
@@ -246,6 +246,11 @@ bool LogSink::write(int level, const std::string& source, const std::string& tex
 
     char stamp[32]{};
     if (std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &local) == 0)
+    {
+        return false;
+    }
+
+    if (!open_date(std::string(stamp, 10)))
     {
         return false;
     }

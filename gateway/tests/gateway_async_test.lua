@@ -11,6 +11,8 @@ local received = {} -- Handler 收到的解码请求和断开通知。
 local next_handle = 10 -- Worker 创建时分配的可区分 handle。
 local now_tick = 0 -- 所有 Service 使用的单调 Tick，每 Tick 为 10ms。
 local fail_worker_start = false -- 下一次启动时注入 Codec 初始化失败。
+local pause_stage -- 指定启动等待点，测试显式恢复协程。
+local awakened -- stop 等待 start 交回资源时的唤醒对象。
 local accepts -- Gateway 提交给 Socket 的监听回调。
 local create_service -- 先声明，供 Skynet.newservice 在运行时加载 Worker。
 
@@ -69,17 +71,26 @@ create_service = function(handle, filename)
     end
     skynet.error = function() end
     skynet.exit = function() service.exited = true end
+    skynet.wait = function() coroutine.yield() end
+    skynet.wakeup = function(thread) awakened = thread end
     skynet.sleep = function() coroutine.yield() end
     skynet.fork = function(fn) service.timer = coroutine.create(fn) end
     skynet.newservice = function(name)
         assert(name == "flywow_gateway_worker")
         next_handle = next_handle + 1
         create_service(next_handle, "gateway/service/flywow_gateway_worker.lua")
+        if pause_stage == "create" then
+            coroutine.yield()
+        end
         return next_handle
     end
     skynet.call = function(target, _, command, ...)
         assert(target ~= ".handler", "数据路径不能同步等待业务 Handler")
-        return dispatch(target, handle, 1, command, ...)
+        local reply = dispatch(target, handle, 1, command, ...)
+        if command == "start" and pause_stage == "initialize" then
+            coroutine.yield()
+        end
+        return reply
     end
     skynet.send = function(target, _, command, ...)
         queue[#queue + 1] =
@@ -92,8 +103,19 @@ create_service = function(handle, filename)
         return 0
     end
     local socket = {} -- 此测试用 WebSocket 驱动数据路径，TCP 的真实分帧由集成场景覆盖。
-    socket.listen = function(host, port) return 100, host, port end
-    socket.start = function(fd, callback) accepts = callback; return fd end
+    socket.listen = function(host, port)
+        if pause_stage == "listen" then
+            coroutine.yield()
+        end
+        return 100, host, port
+    end
+    socket.start = function(fd, callback)
+        accepts = callback
+        if pause_stage == "start_listener" then
+            coroutine.yield()
+        end
+        return fd
+    end
     socket.close_fd = function(fd) closed[fd] = true end
     socket.invalid = function() return true end
     socket.close = socket.close_fd
@@ -258,4 +280,30 @@ create_service(2, "gateway/service/flywow_gateway.lua")
 local failed = dispatch(2, 8, 1, "start", config)
 assert(not failed.ok and failed.code == "TEST_CODEC_INIT")
 assert(services[13].exited and accepts == nil)
+-- 在各启动等待边界插入 stop，必须先清理本轮 Worker，stop 才能返回。
+fail_worker_start = false
+for index, stage in ipairs({"create", "initialize", "listen", "start_listener"}) do
+    local handle = 100 + index
+    create_service(handle, "gateway/service/flywow_gateway.lua")
+    pause_stage = stage
+    awakened = nil
+    local start_result
+    local stop_result
+    local starter = coroutine.create(function()
+        start_result = dispatch(handle, 8, 1, "start", config)
+    end)
+    assert(coroutine.resume(starter))
+    assert(coroutine.status(starter) == "suspended")
+    local stopper = coroutine.create(function()
+        stop_result = dispatch(handle, 8, 1, "stop")
+    end)
+    assert(coroutine.resume(stopper))
+    assert(stop_result == nil and coroutine.status(stopper) == "suspended")
+    pause_stage = nil
+    assert(coroutine.resume(starter))
+    assert(not start_result.ok and start_result.code == "GATEWAY_START_INTERRUPTED")
+    assert(awakened == stopper)
+    assert(coroutine.resume(stopper))
+    assert(stop_result.ok and coroutine.status(stopper) == "dead")
+end
 print("GATEWAY_ASYNC_UNIT_OK")

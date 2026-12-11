@@ -113,7 +113,7 @@ Logger* flywow_logger_create()
 struct Logger
 {
     std::unique_ptr<LogSink> sink;
-    std::unordered_map<uint32_t, ServiceEntry> services;
+    std::unordered_map<uint32_t, std::string> services;
     int minimum = 1;
 };
 ~~~
@@ -208,7 +208,7 @@ logger/lualib/flywow_logger_preload.lua
 内容：
 
 ~~~lua
-require("flywow_logger").install()
+local installed = require("flywow_logger").install() -- 检查 installed.ok；失败终止启动。
 ~~~
 
 preload 不创建 Native Logger、不打开文件，也不启动第二个 Service。Native Logger 已经由 Skynet 启动链创建；preload 只负责当前 Lua State。
@@ -253,7 +253,7 @@ skynet.error("调试信息", "debug")
         -> tostring 并用空格拼接
         -> 限制正文最大 8 KiB
         -> 拼接 L + 等级 + 正文
-        -> 调用原始 skynet.error
+        -> 通过独立协议 100 调用 skynet.send(".logger", "flywow_logger", ...)
 
 例如：
 
@@ -267,7 +267,7 @@ skynet.error("地图加载完成", "normal")
 L1地图加载完成
 ~~~
 
-Lua 适配层不写文件，只负责过滤、格式化和转发。原始 skynet.error 再把消息交给 Skynet Logger 路由，最终进入 Native callback。
+Lua 适配层不写文件，只负责过滤、格式化和转发。适配器通过独立协议 100 将消息投递到 .logger，最终进入 Native callback；PTYPE_TEXT 原生日志独立接收。
 
 当配置为 normal 时，debug 消息会在 Lua 层被过滤；Native 层也会再次检查等级，防止其他 Native 调用方绕过 Lua 过滤。
 
@@ -285,7 +285,7 @@ Lua 适配层不写文件，只负责过滤、格式化和转发。原始 skynet
 Service 名通过 source handle 保存：
 
 ~~~text
-source handle -> ServiceEntry.name
+source handle -> 名称字符串
 ~~~
 
 最终日志可以显示：
@@ -320,13 +320,13 @@ end
 Lua 模块还提供：
 
 ~~~lua
-require("flywow_logger").flush()
+local flushed = require("flywow_logger").flush() -- 检查 flushed.ok 后再确认关闭。
 ~~~
 
 启用 FlyWow Logger 时，内部发送：
 
 ~~~lua
-skynet.call(".logger", "text", "F")
+skynet.call(".logger", "flywow_logger", "F")
 ~~~
 
 Native callback 收到后执行 LogSink flush，成功返回 OK，失败返回 ERROR。flush 会 yield，因为它使用 skynet.call；它不等价于 fsync，也不能代替其他 Service 的关闭屏障。
@@ -454,3 +454,7 @@ tail -f logs/battle/$(date +%F).log
 3. debug 是否按最低等级过滤；
 4. shutdown 是否完成 flush；
 5. 进程退出后是否没有残留 Logger Service。
+
+## 当前协议与结果合同
+
+内部命令已迁移至独立本机协议 100（flywow_logger）；PTYPE_TEXT 仅承载原生日志正文。install/flush 返回 FlyWowResult<nil>，调用者检查 ok；flush 的 RPC 与写盘失败分别返回 LOGGER_RPC_FAILED、LOGGER_FLUSH_FAILED。SDK、Lua 和 Native 必须成套更新。

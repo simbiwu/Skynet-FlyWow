@@ -5,7 +5,11 @@ local logger = require "flywow_logger"
 skynet.start(function()
     skynet.error("FLYWOW_LOGGER_SAMPLE_NORMAL", "normal")
     skynet.error("FLYWOW_LOGGER_SAMPLE_ERROR")
-    logger.flush()
+    local flushed = logger.flush()
+    if not flushed.ok then
+        skynet.error(flushed.code, flushed.message)
+        return
+    end
 
     print("FLYWOW_LOGGER_SAMPLE_OK")
     io.stdout:flush()

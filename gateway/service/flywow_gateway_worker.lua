@@ -79,6 +79,21 @@ local function set_read_started_ms(connection, read_started_ms)
     update_connection_deadline(connection)
 end
 
+--- 统一记录入站拒绝诊断，调用点保留具体类别与 Result，不记录业务字节。
+---@param connection GatewayConnection 导致拒绝的活动连接。
+---@param code string 对外诊断类别，与 Codec 的细分错误码分开。
+---@param message string 安全诊断文本。
+---@return nil 日志异步投递后返回。
+local function log_payload_error(connection, code, message)
+    gateway_common.log_event(
+    {
+        kind          = "error", -- 入站校验或投递失败。
+        code          = code, -- 保持原有可观测日志类别。
+        message       = message, -- 不包含客户端帧体。
+        connection_id = connection.connection_id, -- 关联发生拒绝的逻辑连接。
+    })
+end
+
 --- 解码并按读取顺序异步投递完整帧；本入口不等待任何业务响应。
 --- connection/payload 由 Gateway 持有，失败时返回 FlyWowResult 并由传输层关闭违规连接。
 ---@param connection GatewayConnection 当前已登记连接。
@@ -87,28 +102,14 @@ end
 local function dispatch_payload(connection, payload)
     -- 帧为空或超过固定上限时停止解码；连接由传输入口验证。
     if #payload == 0 or #payload > gateway_common.MAX_FRAME_BYTES then
-        gateway_common.log_event(
-        {
-            kind          = "error",
-            code          = "FRAME_LIMIT",
-            message       = "payload exceeds configured limit",
-            connection_id = connection.connection_id, -- 当前连接的逻辑编号，用于关联诊断。
-        }
-        )
+        log_payload_error(connection, "FRAME_LIMIT", "payload exceeds configured limit")
         return flywow_result.failure("FRAME_LIMIT", "payload exceeds configured limit")
     end
 
     -- 先把不可信 Protobuf bytes 解为 Envelope；codec 失败以结果返回，不用 pcall 包内部模块。
     local envelope_result = module_state.codec_module.decode_envelope(payload) -- 解码结果；失败时含 codec 错误码与诊断。
     if not envelope_result.ok then
-        gateway_common.log_event(
-        {
-            kind          = "error",
-            code          = "ENVELOPE_DECODE", -- Gateway 对外记录的帧解码失败类别。
-            message       = envelope_result.message, -- codec 诊断仅用于日志。
-            connection_id = connection.connection_id, -- 标识导致本次拒绝的逻辑连接。
-        }
-        )
+        log_payload_error(connection, "ENVELOPE_DECODE", envelope_result.message)
         return envelope_result
     end
 
@@ -117,47 +118,17 @@ local function dispatch_payload(connection, payload)
 
     -- Envelope 已能解码后再比较协议版本；不匹配时不查命令表或调用业务 Service。
     if envelope.protocol_version ~= module_state.gateway_config.protocol_version then
-        gateway_common.log_event(
-        {
-            kind          = "error",
-            code          = "PROTOCOL_VERSION",
-            message       = "unsupported protocol version",
-            connection_id = connection.connection_id, -- 当前连接的逻辑编号，用于关联诊断。
-        }
-        )
+        log_payload_error(connection, "PROTOCOL_VERSION", "unsupported protocol version")
         return flywow_result.failure("PROTOCOL_VERSION", "unsupported protocol version")
     end
 
     -- 用 wire 字段 Envelope.command 查 registry；跨 Service 记录再使用 command_id。
     -- 只按生成 registry 中的 command 定义解释 body，不从客户端输入推导消息类型。
-    if not module_state.codec_module.has_command(envelope.command) then
-        gateway_common.log_event(
-        {
-            kind          = "error",
-            code          = "UNKNOWN_COMMAND",
-            message       = "command is not in generated registry",
-            connection_id = connection.connection_id, -- 当前连接的逻辑编号，用于关联诊断。
-        }
-        )
-        return flywow_result.failure(
-            "UNKNOWN_COMMAND",
-            "command is not in generated registry",
-            { command_id = envelope.command }
-        )
-    end
-
-    -- 已找到命令后才解码其 request body；Protobuf 错误在当前网络消息边界转换为稳定结果。
+    -- Codec 一次查表区分未知命令与缺少 request 类型，再执行 body 解码。
     local request_result =
         module_state.codec_module.decode_request(envelope.command, envelope.body) -- 解码后的业务 record 或 codec 错误。
     if not request_result.ok then
-        gateway_common.log_event(
-        {
-            kind          = "error",
-            code          = "REQUEST_DECODE", -- Gateway 对外记录的业务 body 解码失败类别。
-            message       = request_result.message, -- codec 诊断仅用于日志。
-            connection_id = connection.connection_id, -- 标识导致本次拒绝的逻辑连接。
-        }
-        )
+        log_payload_error(connection, request_result.code == "UNKNOWN_COMMAND" and "UNKNOWN_COMMAND" or "REQUEST_DECODE", request_result.message)
         return request_result
     end
 
@@ -184,14 +155,7 @@ local function dispatch_payload(connection, payload)
 
     -- pinned Skynet 普通 send 成功返回 0；nil 或 false 表示投递失败。
     if not call_succeeded or send_result_or_error == false or send_result_or_error == nil then
-        gateway_common.log_event(
-        {
-            kind          = "error",
-            code          = "HANDLER_SEND", -- handler mailbox 未接收本条请求。
-            message       = tostring(send_result_or_error), -- Skynet send 的拒绝或异常诊断。
-            connection_id = connection.connection_id, -- 标识投递失败的逻辑连接。
-        }
-        )
+        log_payload_error(connection, "HANDLER_SEND", tostring(send_result_or_error))
         return flywow_result.failure("HANDLER_SEND", tostring(send_result_or_error))
     end
 
@@ -209,11 +173,11 @@ local function process_handshake(connection, bytes)
     if handshake_result.ok then
         -- 状态机只生成响应，先提交本地写入；固定 Socket/WS 写接口不 yield。
         local handshake_output = handshake_result.value --[[@as HandshakeOutput]] -- 完整响应及是否需要在写成功后确认 ready。
-        local write_succeeded, write_result_or_error = gateway_common.write_frame(connection, handshake_output.response_bytes) -- 原生写是否返回及其拒绝值或异常。
-        if not write_succeeded or write_result_or_error == false then
+        local written = gateway_common.write_frame(connection, handshake_output.response_bytes) -- 原生写是否返回及其拒绝值或异常。
+        if not written.ok then
             completion_result = flywow_result.failure(
                 "HANDSHAKE_WRITE_FAILED",
-                tostring(write_succeeded and "transport rejected handshake response" or write_result_or_error)
+                written.message
             )
         else
             -- 最终响应写入成功后仍须检查握手期限，确认成功后释放 Native 对象。
@@ -423,9 +387,9 @@ end
 ---@param envelope_bytes string Codec 生成并通过长度检查的 Envelope 字节。
 ---@return nil 提交写入；失败时关闭连接，关闭可能 yield。
 local function write_envelope(connection, envelope_bytes)
-    local write_ok, write_result = gateway_common.write_frame(connection, envelope_bytes)
-    if not write_ok or write_result == false then
-        local reason = write_ok and "transport rejected response" or tostring(write_result)
+    local written = gateway_common.write_frame(connection, envelope_bytes)
+    if not written.ok then
+        local reason = written.message
         skynet.error(
             "GATEWAY_RESPONSE_WRITE_FAILED connection_id=", connection.connection_id,
             " error=", reason
@@ -532,8 +496,6 @@ function module_handler.on_accept_client(fd, peer, connection_id)
             -- 正常和异常退出共享关闭所有权；已被超时或 stop 摘除时不重复关闭。
             gateway_common.close_connection(module_state, connection)
         end)
-    else
-        -- Listener 已将 transport 校验为 TCP 或 WebSocket。
     end
 end
 

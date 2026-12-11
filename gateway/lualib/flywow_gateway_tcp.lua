@@ -47,10 +47,14 @@ end
 --- 添加两字节大端长度头，经保护调用提交 Socket 写入。
 ---@param connection GatewayConnection Worker 持有的 TCP 连接，本函数读取 fd。
 ---@param bytes string 已由调用方检查长度的完整帧体。
----@return boolean call_succeeded 底层写入是否正常返回。
----@return any write_result_or_error 原生返回值或异常诊断；false 表示写入被拒绝。
+---@return FlyWowResult<nil> result 原生写入接受时成功；拒绝或异常返回 TRANSPORT_WRITE_FAILED。
 function M.write_frame(connection, bytes)
-    return pcall(socket.write, connection.fd, string.pack(">I2", #bytes) .. bytes)
+    local ok, accepted = pcall(socket.write, connection.fd, string.pack(">I2", #bytes) .. bytes)
+    if not ok or accepted == false then
+        return flywow_result.failure("TRANSPORT_WRITE_FAILED",
+            ok and "transport rejected frame" or tostring(accepted))
+    end
+    return flywow_result.success()
 end
 
 return M

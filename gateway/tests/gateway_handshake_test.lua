@@ -5,6 +5,7 @@
 local root = assert(arg[1])
 package.path = root .. "/common/lualib/?.lua;" ..
     root .. "/gateway/lualib/?.lua;" .. package.path
+local result = require "flywow_result"
 local handshake_module = require "flywow_gateway_handshake"
 local now_ms, closed = 0, 0 -- 测试控制的单调毫秒时钟与释放次数。
 
@@ -25,9 +26,9 @@ function crypto.create_context(hello)
     debug.setmetatable(native, { __index = { -- 为测试 userdata 提供与 Native 相同的 verify/close 方法。
         verify = function(_, bytes) -- 接收测试 proof，返回固定的服务端证明。
             if bytes ~= string.char(3) .. string.rep("p", 32) then
-                return nil, { code = "HANDSHAKE_PROOF", message = "test proof mismatch" }
+                return result.failure("HANDSHAKE_PROOF", "test proof mismatch")
             end
-            return string.char(4) .. string.rep("r", 32)
+            return result.success(string.char(4) .. string.rep("r", 32))
         end,
         close = function(self) -- 关闭本测试持有的文件 userdata 并记录释放次数。
             closed = closed + 1
@@ -35,7 +36,7 @@ function crypto.create_context(hello)
             close_file(self)
         end,
     } })
-    return native, string.char(2, 1) .. string.rep("c", 97)
+    return result.success({context = native, challenge = string.char(2, 1) .. string.rep("c", 97)})
 end
 local gateway_config = { handshake_timeout_ms = 1000 } -- 普通握手场景共用的超时配置。
 local long_timeout_result = handshake_module.init({ handshake_timeout_ms = 0x80000000 * 10 }, crypto, read_clock_ms)

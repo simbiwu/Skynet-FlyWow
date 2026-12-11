@@ -16,6 +16,10 @@ int flywow_logger_probe_native_init(void*, skynet_context* context, const char*)
     flywow_logger::log_write(context, flywow_logger::LogLevel::kDebug, "NATIVE_DEBUG");
     flywow_logger::log_write(context, flywow_logger::LogLevel::kNormal, "NATIVE_NORMAL");
     flywow_logger::log_write(context, flywow_logger::LogLevel::kError, "NATIVE_ERROR");
+    skynet_error(context, "Retry connection failed");
+    skynet_error(context, "U");
+    skynet_error(context, "F");
+    skynet_error(context, "L0raw");
     return 0;
 }
 

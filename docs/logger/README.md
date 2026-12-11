@@ -22,7 +22,7 @@ Logger 是 C++17 Native Skynet Service，固定验证 Skynet v1.8.0、bundled Lu
 bash scripts/build_flywow.sh /path/to/server/third_party/skynet
 ~~~
 
-产物统一在 FlyWow build/native；不需要 module_paths.py、生成的路径文件或环境变量。宿主进程配置按需直接写搜索路径：lua_path 查找 FlyWow Lua 模块，lua_cpath 查找 Lua Binding，cpath 查找 Native Service。配置路径相对 Server 根目录，启动前工作目录为 server/。
+产物统一在 FlyWow build/native；不需要 module_paths.py、生成的路径文件或环境变量。宿主进程配置按需直接写搜索路径：lua_path 同时包含 logger/lualib/?.lua 和 common/lualib/?.lua，查找 FlyWow Lua 模块，lua_cpath 查找 Lua Binding，cpath 查找 Native Service。配置路径相对 Server 根目录，启动前工作目录为 server/。
 
 Gateway/Battle 的 Logger 配置是普通 Skynet 配置字段，无需 helper include：
 
@@ -77,7 +77,7 @@ skynet.error("地图加载失败")
 flywow_logger::register_service(ctx, "my_native_service");
 flywow_logger::log_write(
     ctx,
-    flywow_logger::LogLevel::Normal,
+    flywow_logger::LogLevel::kNormal,
     "地图加载完成");
 ~~~
 
@@ -97,20 +97,23 @@ console 开启时，日志仅格式化一次，文件和 stdout 共用完整行�
 
 这些限制不是 Skynet mailbox 硬容量。原生 C 日志、多来源高压仍可能积压；Native SDK 不创建额外共享队列，不承诺无限吞吐。Skynet overload 日志可提示积压，商业负载容量需独立压测。
 
-运行时写盘失败直接向 stderr 限频报告，关闭文件，下次日志最多每秒尝试重开。故障期可能丢日志，没有无界补偿缓存。刷新失败返回 ERROR，Lua flush 抛异常，关闭流程不能谎报成功。
+运行时写盘失败直接向 stderr 限频报告，关闭文件，下次日志最多每秒尝试重开。故障期可能丢日志，没有无界补偿缓存。刷新失败返回 ERROR，Lua flush 返回失败的 FlyWowResult，关闭流程不能谎报成功。
 
 ## 内部协议与优雅关闭
 
-内部文本消息的第一个字符是命令：
+内部消息使用独立协议号 100（flywow_logger），第一个字符是命令；PTYPE_TEXT 始终作为 ERROR 正文：
 - L：后跟等级 0/1/2 和正文，表示写入日志。
 - R：后跟来源名称，登记 source handle 的可读名称。
 - U：不带正文，注销当前 source 的名称。
 - F：不带正文，请求刷新文件并通过 session 返回 OK/ERROR。
 
-普通未标记文本按 error。只允许本机 Service 调用，不提供网络日志控制口。Skynet 标准 .logger 是其启动链明确的发现合同。
+PTYPE_TEXT 普通文本按 error。只允许本机 Service 调用，不提供网络日志控制口。Skynet 标准 .logger 是其启动链明确的发现合同。
 
 ~~~lua
-require("flywow_logger").flush()
+local flushed = require("flywow_logger").flush()
+if not flushed.ok then
+    skynet.error(flushed.code, flushed.message)
+end
 ~~~
 
 flush 会 yield；确认 Logger 已处理到此控制消息并刷新，不能替代其他 Service 的静止屏障。先停止接入、收齐业务清理回复、写最后日志，再等待 flush 成功，最后退出进程。Gateway/Battle shutdown_coordinator 已按该顺序接入。SIGKILL 无法执行收尾。
@@ -129,4 +132,8 @@ C++ 文件测试实际验证跨天、追加、转义、非法目录、/dev/full 
 
 ## 升级与回滚
 
-同一固定提交成套更新 SDK、Lua 与 Native，L/R/U/F 命令格式不兼容变化必须升级版本。无在线配置重载。回滚时移除 flywow_logger 配置与 Logger preload，恢复默认 logservice/logger；业务 skynet.error 保持可用，但级别字符串被原生接口当正文。Native SDK 自动回退且保留级别标记。
+同一固定提交成套更新 SDK、Lua 与 Native，独立协议号及 L/R/U/F 命令格式不兼容变化必须升级版本。无在线配置重载。回滚时移除 flywow_logger 配置与 Logger preload，恢复默认 logservice/logger；业务 skynet.error 保持可用，但级别字符串被原生接口当正文。Native SDK 自动回退且保留级别标记。
+
+install/flush 均返回 FlyWowResult<nil>；失败码为 LOGGER_INVALID_LEVEL、LOGGER_RPC_FAILED、LOGGER_FLUSH_FAILED。发送端正文预算为 8192 字节，截断标记不计入预算；继续执行参数 tostring 以保持原有语义。最终转义及原生正文限长由 Sink 负责。
+
+协议号 100 由启用 Logger 的 Lua State 使用；仅 require 或未启用时不注册。install/flush 遇到协议占用返回 LOGGER_PROTOCOL_CONFLICT。Logger CTest 同时运行文件测试和适配器回归。Native Service 以 string_view 借用正文，Sink 同步消费并完成最终转义及截断。

@@ -231,7 +231,7 @@ std::string buildChallenge(CryptoContext *crypto_context, const char *hello)
 
 /// Lua 握手模块 在 hello 阶段调用 create_context，创建独占密码上下文及挑战。
 /// @param state 栈索引 1 是完整 HELLO 字节串；由 LuaBinding 校验参数。
-/// @return Lua 返回 userdata、challenge；参数或密码操作失败返回 nil、错误记录。
+/// @return Binding 内部载荷为 userdata/challenge；注册边界统一发布 FlyWowResult。
 // newUserdata 构造并在 registry 保活对象后恢复参数栈 [hello]；returnValues 再压入 userdata 与 challenge。
 // 失败时清理其密钥，userdata 内存仍由 Lua GC 回收，不手工析构两次。
 int create_context(lua_State *state)
@@ -280,14 +280,14 @@ int create_context(lua_State *state)
 
 /// Lua 握手模块 在 proof 阶段验证客户端证明并生成服务端证明。
 /// @param state 索引 1 为本模块 userdata，索引 2 为 33 字节 CLIENT_PROOF。
-/// @return 成功返回 33 字节 SERVER_READY；失败返回 nil、错误记录。
+/// @return Binding 内部载荷为 SERVER_READY；注册边界统一发布 FlyWowResult。
 // 只借用栈中的 userdata；returnValues 追加输出，LuaBinding 负责错误结果与栈平衡。
 int verify(lua_State *state)
 {
     LuaBinding lua_binding(state); // 只在本回调内管理参数转换和 userdata 强引用，不拥有 Lua State。
     // 从 Lua 栈借用已构造对象；本回调只保活引用，对象内存与析构仍归 userdata。
     CryptoContext *crypto_context = nullptr;
-    std::string proof_bytes; // 从第二个参数复制的完整 CLIENT_PROOF，验证期间只读。
+    std::string    proof_bytes; // 从第二个参数复制的完整 CLIENT_PROOF，验证期间只读。
     if (!lua_binding.readUserdata(1, kCryptoMetatable, crypto_context) ||
         !lua_binding.readValue(2, proof_bytes))
     {
@@ -304,7 +304,7 @@ int verify(lua_State *state)
 
     // 预期客户端 HMAC，与收到的证明做常量时间比较。
     std::array<unsigned char, 32> expected_client_proof = {};
-    std::string ready_bytes; // 密码运算成功后交给 Lua 的 SERVER_READY。
+    std::string                   ready_bytes; // 密码运算成功后交给 Lua 的 SERVER_READY。
     try
     {
         // 以用途前缀与 transcript 摘要计算预期客户端证明，不接受来自其他连接的证明。
@@ -353,6 +353,39 @@ int close(lua_State *state)
     clearCryptoContext(crypto_context);
     return lua_binding.returnValues();
 }
+/// 将 Binding 内部返回栈发布为唯一 FlyWowResult；不暴露内部诊断对。
+/// @param state 借用 Lua 栈，Binding 回调完成后只构造普通结果表。
+/// @return 一个结果；create 成功载荷包含 context/challenge，verify 为 bytes，close 为空。
+template <int (*Function)(lua_State *)> int resultCallback(lua_State *state)
+{
+    const int  count  = LuaBinding::nativeCallback<Function>(state);
+    const bool failed = count == 2 && lua_isnil(state, -2);
+    lua_createtable(state, 0, 3);
+    lua_pushboolean(state, !failed);
+    lua_setfield(state, -2, "ok");
+    if (failed)
+    {
+        lua_getfield(state, -2, "code");
+        lua_setfield(state, -2, "code");
+        lua_getfield(state, -2, "message");
+        lua_setfield(state, -2, "message");
+    }
+    else if (count == 2)
+    {
+        lua_createtable(state, 0, 2);
+        lua_pushvalue(state, -4);
+        lua_setfield(state, -2, "context");
+        lua_pushvalue(state, -3);
+        lua_setfield(state, -2, "challenge");
+        lua_setfield(state, -2, "value");
+    }
+    else if (count == 1)
+    {
+        lua_pushvalue(state, -2);
+        lua_setfield(state, -2, "value");
+    }
+    return 1;
+}
 } // namespace
 } // namespace flywow_gateway
 
@@ -368,15 +401,15 @@ extern "C" int luaopen_flywow_gateway_crypto(lua_State *state)
     using namespace flywow_gateway;
     // 这两张静态表只描述模块 API；每个 Lua State 注册自己的元表，不在此创建密码上下文。
     static const luaL_Reg methods[] = {
-        {"verify", &LuaBinding::nativeCallback<verify>},
-        {"close", &LuaBinding::nativeCallback<close>},
+        {"verify", &resultCallback<verify>},
+        {"close", &resultCallback<close>},
         {nullptr, nullptr},
     };
     // 注册 CryptoContext 元表及 verify/close；内部安装 __index、托管 __gc，并恢复入口栈高度。
     LuaBinding::registerUserdata<CryptoContext>(state, kCryptoMetatable, methods);
 
     static const luaL_Reg functions[] = {
-        {"create_context", &LuaBinding::nativeCallback<create_context>},
+        {"create_context", &resultCallback<create_context>},
         {nullptr, nullptr},
     };
     // 将 create_context 注册到新建的模块表；该表压入栈顶，作为 require 的唯一返回值。

@@ -16,25 +16,29 @@ end
 local function encode(bytes)
     return (bytes:gsub(".", function(c) return string.format("%02x", c:byte()) end))
 end
-local context, challenge = crypto.create_context(decode(assert(io.read())))
+local created = crypto.create_context(decode(assert(io.read())))
+assert(created.ok, created.message)
+local context, challenge = created.value.context, created.value.challenge
 io.write(encode(challenge), "\n"); io.flush()
 local proof = decode(assert(io.read())) -- 独立参考实现产生的有效证明，用于验证不可复用。
 -- close-before-verify 模式使用参考实现为此挑战算出的有效证明，单独验证 close 对活动对象的失效作用。
 if arg[2] == "close_before_verify" then
     context:close()
-    local rejected, close_error = context:verify(proof) -- 原本有效的证明现在也不得通过。
-    assert(rejected == nil and close_error.code == "HANDSHAKE_PROOF")
+    local close_error = context:verify(proof) -- 原本有效的证明现在也不得通过。
+    assert(not close_error.ok and close_error.code == "HANDSHAKE_PROOF")
     context:close()
     print("NATIVE_CLOSE_BEFORE_VERIFY_OK")
     return
 end
-local ready = context:verify(proof)
+local verified = context:verify(proof)
+assert(verified.ok, verified.message)
+local ready = verified.value
 io.write(encode(ready), "\n"); io.flush()
-local rejected, proof_error = context:verify(proof)
-assert(rejected == nil and proof_error.code == "HANDSHAKE_PROOF")
+local proof_error = context:verify(proof)
+assert(not proof_error.ok and proof_error.code == "HANDSHAKE_PROOF")
 context:close(); context:close()
-local after_close, close_error = context:verify(proof) -- 关闭后连原先有效证明也必须被拒绝。
-assert(after_close == nil and close_error.code == "HANDSHAKE_PROOF")
-local invalid, key_error = crypto.create_context(string.char(1, 1, 4) .. string.rep("\0", 64))
-assert(invalid == nil and key_error.code == "INVALID_PUBLIC_KEY")
+local close_error = context:verify(proof) -- 关闭后连原先有效证明也必须被拒绝。
+assert(not close_error.ok and close_error.code == "HANDSHAKE_PROOF")
+local key_error = crypto.create_context(string.char(1, 1, 4) .. string.rep("\0", 64))
+assert(not key_error.ok and key_error.code == "INVALID_PUBLIC_KEY")
 print("NATIVE_LIFECYCLE_OK")

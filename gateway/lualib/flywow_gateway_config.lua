@@ -8,7 +8,7 @@ local M = {}
 ---@param min_value integer 合法范围下界，含端点。
 ---@param max_value integer 合法范围上界，含端点。
 ---@return FlyWowResult<integer> 成功 value 为整数；类型或范围错误返回 GATEWAY_CONFIG_INVALID。
-function M.validate_integer_config(config_value, config_name, min_value, max_value)
+local function validate_integer_config(config_value, config_name, min_value, max_value)
     if type(config_value) ~= "number" or math.type(config_value) ~= "integer" then
         return flywow_result.failure(
             "GATEWAY_CONFIG_INVALID",
@@ -72,7 +72,7 @@ function M.normalize_config(startup_config)
     }
 
     -- 连接配额由宿主按部署资源显式分配；Lua integer 本身是唯一数值表示上界。
-    local validation_result = M.validate_integer_config(startup_config.max_clients, "max_clients", 1, math.maxinteger)
+    local validation_result = validate_integer_config(startup_config.max_clients, "max_clients", 1, math.maxinteger)
     if not validation_result.ok then
         return validation_result
     end
@@ -81,7 +81,7 @@ function M.normalize_config(startup_config)
     normalized.max_clients = validation_result.value
 
     -- port 和 protocol_version 必须由宿主显式提供。
-    validation_result = M.validate_integer_config(startup_config.port, "port", 1, 65535)
+    validation_result = validate_integer_config(startup_config.port, "port", 1, 65535)
     if not validation_result.ok then
         return validation_result
     end
@@ -100,11 +100,14 @@ function M.normalize_config(startup_config)
             { field = "thread", value = tostring(node_thread_value) }
         )
     end
+
     -- 只在缺省时使用 Node 线程数，显式值交给同一范围校验。
     if worker_count == nil then
         worker_count = node_thread_count
     end
-    local worker_count_result = M.validate_integer_config(
+
+    -- 校验最终 Worker 数量，避免显式配置绕过当前范围。
+    local worker_count_result = validate_integer_config(
         worker_count,
         "worker_count",
         1,
@@ -113,10 +116,12 @@ function M.normalize_config(startup_config)
     if not worker_count_result.ok then
         return worker_count_result
     end
+
+    -- 记录校验后的池大小，Listener 据此创建 Worker。
     normalized.worker_count = worker_count_result.value
 
     -- protocol_version 必须显式提供，沿用相同的整数边界合同。
-    validation_result = M.validate_integer_config(startup_config.protocol_version, "protocol_version", 1, 0xffffffff)
+    validation_result = validate_integer_config(startup_config.protocol_version, "protocol_version", 1, 0xffffffff)
     if not validation_result.ok then
         return validation_result
     end
@@ -130,7 +135,7 @@ function M.normalize_config(startup_config)
     end
 
     -- 仅缺省时补默认值；显式输入原样交给下方整数边界校验。
-    validation_result = M.validate_integer_config(candidate, "read_timeout_ms", 1, math.maxinteger)
+    validation_result = validate_integer_config(candidate, "read_timeout_ms", 1, math.maxinteger)
     if not validation_result.ok then
         return validation_result
     end
@@ -144,7 +149,7 @@ function M.normalize_config(startup_config)
     end
 
     -- 仅缺省时补默认值；显式输入原样交给下方整数边界校验。
-    validation_result = M.validate_integer_config(candidate, "idle_timeout_ms", 1, math.maxinteger)
+    validation_result = validate_integer_config(candidate, "idle_timeout_ms", 1, math.maxinteger)
     if not validation_result.ok then
         return validation_result
     end
@@ -158,7 +163,7 @@ function M.normalize_config(startup_config)
     end
 
     -- 仅缺省时补默认值；显式输入原样交给下方整数边界校验。
-    validation_result = M.validate_integer_config(candidate, "handshake_timeout_ms", 1, math.maxinteger)
+    validation_result = validate_integer_config(candidate, "handshake_timeout_ms", 1, math.maxinteger)
     if not validation_result.ok then
         return validation_result
     end

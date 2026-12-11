@@ -187,6 +187,9 @@ end
 ---@return FlyWowResult<table> 成功 value 为业务 request；schema 或 body 错误返回 GATEWAY_REQUEST_DECODE_FAILED。
 function M.decode_request(command_id, body)
     local definition = registry.commands[command_id] -- 已验证命令对应的请求类型。
+    if definition == nil then
+        return flywow_result.failure("UNKNOWN_COMMAND", "command is not in generated registry", {command_id = command_id})
+    end
     if type(definition) ~= "table" or type(definition.request_type) ~= "string" then
         return flywow_result.failure(
             "GATEWAY_REQUEST_DECODE_FAILED",

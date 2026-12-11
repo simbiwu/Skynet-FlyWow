@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <string>
+#include <string_view>
 
 namespace flywow_logger
 {
@@ -26,11 +27,11 @@ public:
     LogSink(const LogSink&) = delete;
     LogSink& operator=(const LogSink&) = delete;
 
-    /// 按 now 的本地日期追加一行日志。
+    /// 按 now 的本地日期追加一行日志；source/text 只借用到本次同步调用返回。
     /// level 使用 0/1/2 表示 DEBUG/NORMAL/ERROR；source 是展示文本，真实身份由上层附带 handle。
     /// 普通文件日志保留 stdio 缓冲，ERROR 立即 fflush；stdout 镜像每条刷新。
     /// 返回值仍仅表示文件写入/刷新结果，stdout 错误不覆盖文件失败语义。
-    bool write(int level, const std::string& source, const std::string& text,
+    bool write(int level, std::string_view source, std::string_view text,
                std::chrono::system_clock::time_point now = std::chrono::system_clock::now());
 
     /// 刷新用户态 stdio 缓冲，不执行 fsync；没有打开文件或刷新失败时返回 false。
@@ -41,6 +42,9 @@ public:
     bool open_day(std::chrono::system_clock::time_point now);
 
 private:
+    // write 已完成时间转换时复用日期，避免第二次 localtime_r。
+    bool open_date(const std::string& date);
+
     /// 记录一次失败并关闭失效句柄；下一次 open_day 到达重试时间后再尝试恢复。
     void reportFailure();
 

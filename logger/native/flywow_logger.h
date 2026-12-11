@@ -19,6 +19,7 @@ extern "C"
 #undef FLYWOW_LOGGER_SKIP_MALLOC_HEADER
 #endif
 
+#include "log_limits.h"
 #include <cstring>
 #include <string>
 
@@ -31,7 +32,6 @@ enum class LogLevel
     kError  = 2
 };
 
-constexpr std::size_t kMaxMessageSize = 8192;
 constexpr std::size_t kMaxServiceNameSize = 128;
 
 // Logger 文本消息的第一个字符是保留命令；Native callback 按字符选择处理分支。
@@ -39,6 +39,9 @@ constexpr std::size_t kMaxServiceNameSize = 128;
 // R：后面跟 Service 名称，建立 source handle 到可读名称的映射。
 // U：不带正文，注销当前 source handle 的名称映射。
 // F：不带正文，请求立即刷新当前日志文件。
+// 独立本机消息类型，不能与普通 PTYPE_TEXT 共用命令空间。
+constexpr int kProtocol = 100;
+
 constexpr char kCommandLog        = 'L';
 constexpr char kCommandRegister   = 'R';
 constexpr char kCommandUnregister = 'U';
@@ -73,10 +76,13 @@ inline bool enabled(skynet_context* context)
     return service != nullptr && std::strcmp(service, "flywow_logger") == 0;
 }
 
-// 向当前进程的 Logger 投递一条分级日志。
-// level 决定过滤等级；message 只借用到本次调用结束，最长处理 8 KiB，超出部分会标记截断。
-// 函数可能进行一次 std::string 分配，但不会 I/O、加锁、yield 或抛出异常；失败静默丢弃，不能破坏业务控制流。
-// 未启用 FlyWow 时发送可读的普通文本；启用后使用内部标记，让 Native Logger 保留等级。
+/// 向当前进程的 Logger 投递一条分级日志。
+/// level 决定过滤等级；message 只借用到本次调用结束，最长处理 8 KiB，超出部分会标记截断。
+/// 发送可能分配及取得 Skynet 队列锁，不执行文件 I/O 或 yield；失败静默丢弃。
+/// 未启用 FlyWow 时发送可读的普通文本；启用后使用内部标记，让 Native Logger 保留等级。
+/// @param context 当前 Service 的借用上下文。
+/// @param level 日志等级。
+/// @param message 借用至返回的 NUL 结尾正文，最多读取预算加一字节。
 inline void log_write(skynet_context* context, LogLevel level, const char* message) noexcept
 {
     if (context == nullptr || message == nullptr)
@@ -113,7 +119,8 @@ inline void log_write(skynet_context* context, LogLevel level, const char* messa
         if (custom)
         {
             // Native Logger 会识别 L 和等级，去掉两个命令字节后写盘。
-            skynet_error(context, "%c%d%s", kCommandLog, severity, text.c_str());
+            text.insert(0, std::string(1, kCommandLog) + static_cast<char>('0' + severity));
+            skynet_sendname(context, 0, ".logger", kProtocol, 0, text.data(), text.size());
         }
         else
         {
@@ -126,9 +133,11 @@ inline void log_write(skynet_context* context, LogLevel level, const char* messa
     }
 }
 
-// 登记当前 Native Service 的展示名称。
-// name 只借用到本次调用，最多发送 128 字节；Logger 用 source handle 作为真实身份。
-// 未启用 FlyWow 时无副作用；启用时异步投递，不等待、不直接写盘。
+/// 登记当前 Native Service 的展示名称。
+/// name 只借用到本次调用，最多发送 128 字节；Logger 用 source handle 作为真实身份。
+/// 未启用 FlyWow 时无副作用；启用时异步投递，不等待、不直接写盘。
+/// @param context 当前 Service 的借用上下文。
+/// @param name 借用至返回的 NUL 结尾名称，最多读取 128 字节。
 inline void register_service(skynet_context* context, const char* name)
 {
     if (context == nullptr || name == nullptr || !enabled(context))
@@ -136,7 +145,8 @@ inline void register_service(skynet_context* context, const char* name)
         return;
     }
 
-    skynet_error(context, "%c%.*s", kCommandRegister,
-        static_cast<int>(kMaxServiceNameSize), name);
+    std::string text(1, kCommandRegister);
+    text.append(name, ::strnlen(name, kMaxServiceNameSize));
+    skynet_sendname(context, 0, ".logger", kProtocol, 0, text.data(), text.size());
 }
 }

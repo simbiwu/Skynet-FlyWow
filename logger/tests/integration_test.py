@@ -20,7 +20,7 @@ def run_probe(skynet, framework, build, directory, level, enabled=True, bad_path
         "luaservice = " + json.dumps(str(tests / "?.lua") + ";" + str(skynet / "service/?.lua")),
         "lualoader = " + json.dumps(str(skynet / "lualib/loader.lua")),
         "lua_path = " + json.dumps(str(skynet / "lualib/?.lua") + ";" +
-            str(skynet / "lualib/?/init.lua") + ";" + str(framework / "logger/lualib/?.lua")),
+            str(skynet / "lualib/?/init.lua") + ";" + str(framework / "logger/lualib/?.lua") + ";" + str(framework / "common/lualib/?.lua")),
         "lua_cpath = " + json.dumps(str(skynet / "luaclib/?.so")),
         "cpath = " + json.dumps(str(skynet / "cservice/?.so") + ";" + str(build / "native/?.so") + ";" + str(build / "cmake/logger/?.so")),
     ]
@@ -73,6 +73,8 @@ def main():
             assert ("PROBE_DEBUG" in text) == (level == "debug")
             assert ("PROBE_NORMAL" in text) == (level != "error")
             assert "PROBE_ERROR" in text and "NATIVE_ERROR" in text
+            for raw in ("Retry connection failed", "U", "F", "L0raw"):
+                assert "] " + raw + "\n" in text
             assert ("NATIVE_DEBUG" in text) == (level == "debug")
             assert ("NATIVE_NORMAL" in text) == (level != "error")
             if level != "error":

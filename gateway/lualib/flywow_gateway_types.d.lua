@@ -9,8 +9,8 @@
 ---@field message string 诊断文本；不得解析它决定握手流程。
 
 ---@class GatewayCryptoContext
----@field close fun(self: GatewayCryptoContext) 清除 Native 握手资源。
----@field verify fun(self: GatewayCryptoContext, proof: string): string|nil, GatewayNativeError|nil 校验证明，返回 READY 或错误。
+---@field close fun(self: GatewayCryptoContext): FlyWowResult<nil> 清除 Native 握手资源。
+---@field verify fun(self: GatewayCryptoContext, proof: string): FlyWowResult<string> 校验证明，成功 value 为 READY，失败携带稳定 code/message。
 
 --- 每条连接独占的握手状态，由 Worker 持有。
 ---@class HandshakeContext

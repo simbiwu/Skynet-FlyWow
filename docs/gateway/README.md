@@ -131,3 +131,5 @@ connection_id=0 的广播只作用于当前 Gateway 实例。多 Gateway 节点�
 ## 双向 Proxy 的接入
 
 内部 Service 之间按消息命令区分方向。使用同一 Proxy 接收 Worker 请求与远端 Battle 回包时，Worker 入站使用 `send_data`，Battle 回包可使用宿主定义的 `send_response`。Proxy 将回包以 `send_data` 提交给 Gateway handle，避免按发送方 handle 推断方向。内部命令调整需要 Proxy 与 Battle 调用方一起部署。
+
+启动中的首次 stop 会等待 start 完成临时 Worker/fd 清理后才回复；重复 stop 的既有立即返回合同不变。Native create_context/verify/close 均返回 FlyWowResult，创建载荷为 context/challenge，verify 载荷为 SERVER_READY bytes。传输 write_frame 统一返回 FlyWowResult，失败码 TRANSPORT_WRITE_FAILED。
