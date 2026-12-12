@@ -129,9 +129,39 @@ bool scanDirectory(const std::string &directory, const std::string &relative, st
             continue;
         }
         // 只登记 .lua/.patch；相对路径交由 Controller 检查和分类。
-        // files 由所有递归层共用；保存相对发布目录的路径，不能把本机绝对路径交给 Controller。
+        // paths 由所有递归层共用；保存相对发布目录的路径，不能把本机绝对路径交给 Controller。
         paths.push_back(child_relative);
     }
+}
+
+// 所有分量通过词法检查后，调用方才可创建父目录。components 由调用方传入空容器。
+bool splitRelativePath(const std::string &relative, std::vector<std::string> &components)
+{
+    if (relative.empty() || relative[0] == '/' || relative.size() >= PATH_MAX ||
+        relative.find('\\') != std::string::npos || relative.find('\0') != std::string::npos)
+    {
+        return false;
+    }
+    // offset 指向下一个分量，末尾斜杠会产生空分量并被拒绝。
+    std::size_t offset = 0;
+    while (offset <= relative.size())
+    {
+        // 当前目录分量结束位置；无斜杠时当前分量就是文件名。
+        const auto separator = relative.find('/', offset);
+        // 当前路径分量；先拒绝空名、点和上级目录，再加入安全路径。
+        const auto component = relative.substr(offset, separator - offset);
+        if (component.empty() || component == "." || component == "..")
+        {
+            return false;
+        }
+        components.push_back(component);
+        if (separator == std::string::npos)
+        {
+            break;
+        }
+        offset = separator + 1;
+    }
+    return true;
 }
 
 // 与扫描和 Controller 配置共用的相对目录检查；逐级拒绝链接和特殊文件。
@@ -139,40 +169,19 @@ bool resolveDirectory(const std::string &root_argument, const std::string &relat
                       std::string &directory)
 {
     std::string root; // 校验相对目录时使用的规范化根路径，仅在本函数中使用。
-    if (!resolvePath(root_argument, root) || relative.empty() || relative.size() >= PATH_MAX ||
-        relative.find('\0') != std::string::npos || relative[0] == '/' ||
-        relative.find('\\') != std::string::npos)
+    std::vector<std::string> components;
+    if (!splitRelativePath(relative, components) || !resolvePath(root_argument, root))
     {
         return false;
     }
 
-    // root 是已解析的信任边界；directory 逐段构建目标，最后再次核验规范路径的包含关系。
-    directory          = root;
-    // relative 中下一个目录分量的起始位置。
-    std::size_t offset = 0;
-    while (offset < relative.size())
+    directory = root;
+    for (const auto &component : components)
     {
-        // 当前分量后面的斜杠位置；找不到表示已到路径末尾。
-        const std::size_t separator = relative.find('/', offset);
-        // 从相对路径取出的单个目录名，逐段拒绝空名、点和上级跳转。
-        const std::string component = relative.substr(offset, separator - offset);
-        if (component.empty() || component == "." || component == "..")
-        {
-            return false;
-        }
         directory += "/" + component;
         struct stat attributes;
         if (directory.size() >= PATH_MAX || lstat(directory.c_str(), &attributes) != 0 ||
             !S_ISDIR(attributes.st_mode) || S_ISLNK(attributes.st_mode))
-        {
-            return false;
-        }
-        if (separator == std::string::npos)
-        {
-            break;
-        }
-        offset = separator + 1;
-        if (offset == relative.size())
         {
             return false;
         }
@@ -209,33 +218,10 @@ struct FileHandle
 bool resolveFile(const std::string &root_argument, const std::string &relative, bool create_parents,
                  std::string &path)
 {
-    if (relative.empty() || relative[0] == '/' || relative.size() >= PATH_MAX ||
-        relative.find('\\') != std::string::npos || relative.find('\0') != std::string::npos ||
-        !resolvePath(root_argument, path))
+    std::vector<std::string> components;
+    if (!splitRelativePath(relative, components) || !resolvePath(root_argument, path))
     {
         return false;
-    }
-    // relative 来自 Lua 的根目录相对路径；先拆出并校验全部分量，再允许 create_parents 创建中间目录。
-    // 校验后的相对路径各目录名；后续只按这些分量逐级检查或创建目录。
-    std::vector<std::string> components;
-    // contents 中尚未写入临时文件的字节偏移。
-    std::size_t              offset = 0;
-    while (offset <= relative.size())
-    {
-        // 当前目录分量结束位置；无斜杠时当前分量就是文件名。
-        const auto separator = relative.find('/', offset);
-        // 当前路径分量；先拒绝空名、点和上级目录，再加入安全路径。
-        const auto component = relative.substr(offset, separator - offset);
-        if (component.empty() || component == "." || component == "..")
-        {
-            return false;
-        }
-        components.push_back(component);
-        if (separator == std::string::npos)
-        {
-            break;
-        }
-        offset = separator + 1;
     }
 
     // index 指向正在校验的路径分量；只有非末尾分量才可能创建为目录。

@@ -73,15 +73,11 @@ local function resolve_module_identity(name)
     end
 
     -- Native 跟随符号链接得到文件真实路径；后续确认文件在 root_path 内并登记模块名时都使用它。
-    -- Native 的路径解析结果；失败原样提供机器码，成功路径用于宿主边界校验。
-    local resolved_path_result = hotupgrade_native.resolve(source_path)
-    local resolved_path = resolved_path_result.value
-    local resolve_failure = not resolved_path_result.ok and resolved_path_result or nil
-    if not resolved_path then
-        local code = type(resolve_failure) == "table" and resolve_failure.code or "HU_INVALID_PATH"
-        local message = type(resolve_failure) == "table" and resolve_failure.message or tostring(resolve_failure)
-        return flywow_result.failure(code, message)
+    local resolved = hotupgrade_native.resolve(source_path)
+    if not resolved.ok then
+        return resolved
     end
+    local resolved_path = resolved.value
 
     -- 拼出宿主根目录前缀并确认真实文件位于该目录内，拒绝通过符号链接越出 root_path 的文件。
     local root_prefix = root_path == "/" and "/" or root_path .. "/"
@@ -114,8 +110,8 @@ end
 -- 与 Controller Service 使用同一原生消息协议；不建立独立协议/RPC 模块。
 skynet.register_protocol({name = "hotupgrade", id = hotupgrade_common.PROTOCOL_ID, pack = skynet.pack, unpack = skynet.unpack})
 
---- 公开创建与取消入口调用 Controller；RPC 异常转换为统一结果，不解析错误文本。
----@param command string Controller 的创建、唯一创建或取消命令。
+--- 创建、登记和模块许可共用同一 RPC 异常边界。
+---@param command string Controller 命令名。
 ---@param request table 已整理的命令参数；由 Controller 验证业务字段。
 ---@return FlyWowResult<any> Controller 结果或 HU_RPC_FAILED；调用可能 yield。
 local function call_controller(command, request)
@@ -125,6 +121,9 @@ local function call_controller(command, request)
     end)
     if not called then
         return flywow_result.failure("HU_RPC_FAILED", tostring(answer))
+    end
+    if type(answer) ~= "table" or type(answer.ok) ~= "boolean" then
+        return flywow_result.failure("HU_RPC_FAILED", command .. " 返回无效结果")
     end
     return answer
 end
@@ -277,6 +276,52 @@ end
 ---@class FlyWowHotUpgradeStagedServicePatch: FlyWowHotUpgradeServicePatchDefinition
 ---@field rollback? FlyWowHotUpgradeServiceRollback 改写状态或函数前交给批次；仅声明依赖时没有恢复数据。
 
+--- 校验后续按 ipairs 加载的清单，避免空洞截断依赖。
+---@param new_modules any Patch 提供的非 nil 清单。
+---@return FlyWowResult<nil> 非连续数组或无效名称会拒绝本次准备。
+local function validate_new_modules(new_modules)
+    if type(new_modules) ~= "table" or getmetatable(new_modules) ~= nil then
+        return flywow_result.failure("HU_SERVICE_STAGE_FAILED", "new_modules 必须是普通数组")
+    end
+    local item_count = 0
+    local last_index = 0
+    for index, module_name in pairs(new_modules) do
+        if math.type(index) ~= "integer" or index <= 0 or type(module_name) ~= "string" or module_name == "" then
+            return flywow_result.failure("HU_SERVICE_STAGE_FAILED", "new_modules 必须是非空模块名组成的连续数组")
+        end
+        item_count = item_count + 1
+        last_index = math.max(last_index, index)
+    end
+    if item_count ~= last_index then
+        return flywow_result.failure("HU_SERVICE_STAGE_FAILED", "new_modules 必须是连续数组")
+    end
+    return flywow_result.success()
+end
+
+--- 自定义快照可返回 nil 或 false，是否成功只看 ok。
+---@param service_update FlyWowHotUpgradeServiceUpdate 已登记的状态和快照回调。
+---@return FlyWowResult<any> 成功携带旧状态，失败保留快照错误码。
+local function snapshot_service_state(service_update)
+    local result
+    if service_update.snapshot then
+        local called, answer = pcall(service_update.snapshot, service_update.state)
+        if not called then
+            return flywow_result.failure("HU_SERVICE_STAGE_FAILED", tostring(answer))
+        end
+        if type(answer) ~= "table" or type(answer.ok) ~= "boolean" then
+            return flywow_result.failure("HU_SERVICE_STAGE_FAILED", "自定义 snapshot 必须返回 FlyWowResult<any>")
+        end
+        result = answer
+    else
+        result = hotupgrade_module_patch.snapshot_state(service_update.state)
+    end
+    if not result.ok then
+        return flywow_result.failure("HU_SERVICE_STAGE_FAILED",
+            result.message or result.code, {cause_code = result.code})
+    end
+    return result
+end
+
 --- 执行 Service .patch 构建回调，校验更新定义并保存恢复快照。
 ---@param service_patch_source string Controller 固定读取并发送的 Service .patch 源码。
 ---@return FlyWowResult<FlyWowHotUpgradeStagedServicePatch> 成功载荷为提交记录；构建代码抛错或返回字段类型无效时返回 HU_SERVICE_STAGE_FAILED。
@@ -322,20 +367,9 @@ local function stage_service_patch(service_patch_source)
 
     -- 基础更新回调和替换表通过后，校验可选的新模块声明数组。
     if new_modules ~= nil then
-        if type(new_modules) ~= "table" or getmetatable(new_modules) ~= nil then
-            return flywow_result.failure("HU_SERVICE_STAGE_FAILED", "new_modules 必须是普通数组")
-        end
-        local item_count = 0
-        local last_index = 0
-        for index, module_name in pairs(new_modules) do
-            if math.type(index) ~= "integer" or index <= 0 or type(module_name) ~= "string" or module_name == "" then
-                return flywow_result.failure("HU_SERVICE_STAGE_FAILED", "new_modules 必须是非空模块名组成的连续数组")
-            end
-            item_count = item_count + 1
-            last_index = math.max(last_index, index)
-        end
-        if item_count ~= last_index then
-            return flywow_result.failure("HU_SERVICE_STAGE_FAILED", "new_modules 必须是连续数组")
+        local validation = validate_new_modules(new_modules)
+        if not validation.ok then
+            return validation
         end
     end
 
@@ -349,12 +383,15 @@ local function stage_service_patch(service_patch_source)
 
     -- 先检查每个替换目标并保存原函数；有状态迁移时再保存可独立恢复的快照。
     local service_rollback
+    -- 业务回调可能原地改写补丁表，提交与恢复必须使用同一批已验证的键。
+    local replacements
     if update_state or replaces_functions then
         service_rollback =
         {
             restore_state = update_state ~= nil, -- 即使合法快照为 nil 或 false，状态迁移也需要恢复。
             old_functions = {},                                  -- 仅保存将被替换的原函数，Abort 时原样装回。
         }
+        replacements = {}
         for name, replacement_function in pairs(replace_functions or {}) do
             -- 按 Patch 指定的字段读取线上函数，用于验证替换目标并保存恢复引用。
             local old_function = rawget(service_update.functions, name)
@@ -363,39 +400,24 @@ local function stage_service_patch(service_patch_source)
                 return flywow_result.failure("HU_SERVICE_STAGE_FAILED", "只能直接替换现有业务函数")
             end
             service_rollback.old_functions[name] = old_function
+            replacements[name] = replacement_function
         end
     end
 
     -- 只在 Patch 会改状态时保存旧快照；恢复根据 update_state 判断是否使用它。
     if update_state then
-        if service_update.snapshot then
-            local snapshot_called, snapshot_result = pcall(service_update.snapshot, service_update.state)
-            if not snapshot_called then
-                return flywow_result.failure("HU_SERVICE_STAGE_FAILED", tostring(snapshot_result))
-            end
-            if type(snapshot_result) ~= "table" or type(snapshot_result.ok) ~= "boolean" then
-                return flywow_result.failure("HU_SERVICE_STAGE_FAILED", "自定义 snapshot 必须返回 FlyWowResult<any>")
-            end
-            if not snapshot_result.ok then
-                return flywow_result.failure("HU_SERVICE_STAGE_FAILED",
-                    snapshot_result.message or snapshot_result.code, {cause_code = snapshot_result.code})
-            end
-            service_rollback.old_state = snapshot_result.value
-        else
-            local snapshot_result = hotupgrade_module_patch.snapshot_state(service_update.state)
-            if not snapshot_result.ok then
-                return flywow_result.failure("HU_SERVICE_STAGE_FAILED", snapshot_result.message,
-                    {cause_code = snapshot_result.code})
-            end
-            service_rollback.old_state = snapshot_result.value
+        local snapshot = snapshot_service_state(service_update)
+        if not snapshot.ok then
+            return snapshot
         end
+        service_rollback.old_state = snapshot.value
     end
 
     -- 后续加载和安装复用已校验的字段；旧数据只在首次写入前交给本地批次。
     return flywow_result.success(
     {
         update_state      = update_state,      -- 提交时调用的状态迁移回调。
-        replace_functions = replace_functions, -- 提交时安装的函数，与保存旧函数时使用同一个清单。
+        replace_functions = replacements,      -- 与旧函数逐项对应的已验证函数。
         new_modules       = new_modules,       -- 完整校验过、需要先加载的依赖名。
         rollback          = service_rollback,  -- Abort 恢复状态和函数的数据；仅声明依赖时为 nil。
     })
@@ -489,8 +511,6 @@ end
 ---@param request FlyWowHotUpgradeControlRequest Controller 发给当前 Service 的 Update 内容；modules 保存普通模块名和源码，service_patch_source 保存可选的 Service .patch 源码。
 ---@return FlyWowResult<nil> 成功完成本 Service 的候选提交；失败保留恢复记录，交由 Abort 处理
 local function update_batch(batch, request)
-    -- request.modules 和 service_patch_source 是 Controller 为本批固定读取的候选输入。
-    -- Controller 在 Prepare 收口时已固定普通候选；new_modules 在这里才首次加载并登记，从下一批 Stage 起才会匹配。
     -- 清单从构建 Service Patch 前生效，供本协程检查新依赖；普通候选 Stage 结束后撤销。
     local new_module_context =
     {
@@ -499,34 +519,26 @@ local function update_batch(batch, request)
     }
     batch.new_module_context = new_module_context
 
-    -- Service Patch 构建和 new_modules 登记结果；失败时直接撤销本协程的首次加载权限。
-    local service_patch_result = stage_service_patch_and_new_modules(new_module_context.names, request.service_patch_source)
-    if not service_patch_result.ok then
-        batch.new_module_context = nil
-        return service_patch_result
+    local patch = stage_service_patch_and_new_modules(new_module_context.names, request.service_patch_source)
+    local modules
+    if patch.ok and #request.modules > 0 then
+        modules = hotupgrade_module_patch.stage(request.modules, module_state.declared_modules)
     end
-
-    -- 当前 Service 的提交定义和恢复材料；本批没有匹配的 Service Patch 时为 nil。
-    local service_patch = service_patch_result.value
-
-    if #request.modules > 0 then
-        -- 候选可能加载清单内的新模块，保留当前协程的授权直至 Stage 返回。
-        local module_result = hotupgrade_module_patch.stage(request.modules, module_state.declared_modules)
-        batch.new_module_context = nil
-        if not module_result.ok then
-            return module_result
+    -- 普通候选也可能引用新依赖，直到 Stage 完成才撤销加载权限。
+    batch.new_module_context = nil
+    if not patch.ok then
+        return patch
+    end
+    local service_patch = patch.value
+    if modules then
+        if not modules.ok then
+            return modules
         end
-
-        -- 整批核对根表后安装候选字段；提交成功后仅保留 Abort 所需旧导出。
-        local module_stage = module_result.value
-        local commit_result = hotupgrade_module_patch.commit(module_stage)
-        if not commit_result.ok then
-            return flywow_result.failure("HU_ACTIVATE_FAILED", commit_result.message)
+        local commit = hotupgrade_module_patch.commit(modules.value)
+        if not commit.ok then
+            return flywow_result.failure("HU_ACTIVATE_FAILED", commit.message)
         end
-        batch.module_stage = module_stage
-    else
-        -- 纯 Service Patch 或新模块登记没有普通候选，直接结束加载授权。
-        batch.new_module_context = nil
+        batch.module_stage = modules.value
     end
 
     -- update_state、函数安装或 after_upgrade 可能抛错；捕获后返回 HU_ACTIVATE_FAILED，由 Controller 执行 Abort。
@@ -721,16 +733,9 @@ function M.register_service(registration)
         module_paths       = module_paths,          -- 宿主相对文件路径集合；Controller 用它匹配本批普通候选。
         has_service_update = service_update ~= nil, -- Service 是否提供应用和恢复 Service Patch 的本地接口。
     }
-    -- Controller 登记 RPC 是否正常返回，以及它对本 State 登记请求的答复。
-    local registration_call_succeeded, registration_response = pcall(
-        skynet.call, get_hotupgrade_handle(), "hotupgrade", "register", metadata)
-    -- 先保存 Controller 的最终答复；等待中的 require 恢复后会据此决定是否继续加载。
-    local response_is_result = type(registration_response) == "table"
-        and type(registration_response.ok) == "boolean"
-    module_state.registration_accepted = registration_call_succeeded and response_is_result
-        and registration_response.ok == true
-    -- Controller 答复已固定；唤醒所有因本次登记尚未完成而暂停的 require 协程。
-    -- 每个等待者会读取同一个 registration_accepted，再决定继续加载还是报告登记失败。
+    local result = call_controller("register", metadata)
+    -- 句柄获取和登记任一步失败，都必须先固定结果再唤醒等待者。
+    module_state.registration_accepted = result.ok
     for _, waiting_require_thread in ipairs(module_state.registration_waiters) do
         skynet.wakeup(waiting_require_thread)
     end
@@ -738,25 +743,23 @@ function M.register_service(registration)
     -- 全部等待者都已收到唤醒；清空数组，避免继续持有已经恢复的协程。
     module_state.registration_waiters = {}
     -- RPC 失败可能意味着 Controller 已登记；保持本 State 配置，要求宿主终止未 READY 的启动。
-    if not registration_call_succeeded or not response_is_result then
-        return flywow_result.failure("HU_RPC_FAILED", tostring(registration_response))
-    end
-    return registration_response
+    return result
 end
 
 --- 调用原生 require 并验证模块表确实来自已解析的 Lua 文件。
 ---@param module_identity FlyWowHotUpgradeModuleIdentity 已核实的文件身份；用于核对加载来源。
----@param module_load_attempt table 本次加载记录；本函数写入模块表、路径及新增来源映射标记。
+---@param attempt table 本次加载记录；本函数写入模块表、路径及新增来源映射标记。
 ---@return FlyWowResult<nil> 验证成功；Native 来源或导出不符时返回对应 HU 错误。
-local function load_module_exports(module_identity, module_load_attempt)
+local function load_module_exports(module_identity, attempt)
     -- 读取本次确认的文件身份与缓存快照，先拒绝来源不明或别名占用。
     local require_name = module_identity.require_name
     local resolved_path = module_identity.resolved_path
     local canonical_name = module_identity.canonical_name
-    module_load_attempt.module_exports = module_load_attempt.cache_snapshot.module
-    if module_load_attempt.cache_snapshot.module ~= nil
-        and (type(module_load_attempt.cache_snapshot.module) ~= "table"
-            or module_state.module_sources[module_load_attempt.cache_snapshot.module] ~= resolved_path) then
+    local cached = attempt.cache_snapshot.module
+    attempt.module_exports = cached
+    if cached ~= nil
+        and (type(cached) ~= "table"
+            or module_state.module_sources[cached] ~= resolved_path) then
         return flywow_result.failure("HU_INVALID_PATH",
             "无法确认缓存模块来源，须先通过 hotupgrade.require 加载: " .. require_name)
     end
@@ -766,19 +769,19 @@ local function load_module_exports(module_identity, module_load_attempt)
     end
 
     -- 若别名已占用，它必须与上面已核对来源的原名缓存指向同一张表。
-    local cached_alias = module_load_attempt.cache_snapshot.canonical_alias
-    if cached_alias ~= nil and not rawequal(cached_alias, module_load_attempt.cache_snapshot.module) then
+    local cached_alias = attempt.cache_snapshot.canonical_alias
+    if cached_alias ~= nil and not rawequal(cached_alias, cached) then
         return flywow_result.failure("HU_DUPLICATE_MODULE",
             "模块路径登记名已被其他模块占用: " .. canonical_name)
     end
 
     -- package.loaded 没有该模块时才调用原生 require；随后检查返回值是 table，且真实文件位于 root_path。
-    if module_load_attempt.module_exports == nil then
+    if attempt.module_exports == nil then
         local require_succeeded, module_exports, loader_path = pcall(require, require_name)
         if not require_succeeded then
             return hotupgrade_common.failure_from_lua_error("HU_MODULE_LOAD_FAILED", module_exports)
         end
-        module_load_attempt.module_exports = module_exports
+        attempt.module_exports = module_exports
         if type(module_exports) ~= "table" then
             return flywow_result.failure("HU_MODULE_EXPORTS_INVALID", "可更新模块必须返回 table")
         end
@@ -786,14 +789,13 @@ local function load_module_exports(module_identity, module_load_attempt)
             if type(loader_path) ~= "string" then
                 return flywow_result.failure("HU_INVALID_PATH", "原生 require 返回了无效模块路径: " .. require_name)
             end
-            -- 加载器返回路径的规范化结果；只与首次搜索固定的路径比较。
-            local actual_path_result = hotupgrade_native.resolve(loader_path)
-            local actual_path = actual_path_result.value
-            local path_failure = not actual_path_result.ok and actual_path_result or nil
-            if actual_path ~= resolved_path then
-                local message = type(path_failure) == "table" and path_failure.message or tostring(path_failure)
+            local actual = hotupgrade_native.resolve(loader_path)
+            if not actual.ok then
+                return flywow_result.failure("HU_INVALID_PATH", actual.message or actual.code)
+            end
+            if actual.value ~= resolved_path then
                 return flywow_result.failure("HU_INVALID_PATH",
-                    "模块加载来源与 package.path 不一致: " .. require_name .. ": " .. message)
+                    require_name .. " 加载来源不一致，预期 " .. resolved_path .. "，实际 " .. actual.value)
             end
         else
             if require ~= skynet_require.require then
@@ -815,10 +817,10 @@ local function load_module_exports(module_identity, module_load_attempt)
             return flywow_result.failure("HU_DUPLICATE_MODULE",
                 "模块路径登记名已被其他模块占用: " .. canonical_name)
         end
-        module_load_attempt.loader_path = loader_path
+        attempt.loader_path = loader_path
         if previous_source == nil then
             module_state.module_sources[module_exports] = resolved_path
-            module_load_attempt.source_mapping_added = true
+            attempt.source_mapping_added = true
         end
     end
     return flywow_result.success()
@@ -833,108 +835,61 @@ local function load_and_register_module(module_identity, authorized_batch_id)
     local require_name = module_identity.require_name
     local canonical_name = module_identity.canonical_name
     local host_relative_path = module_identity.host_relative_path
-    local module_load_attempt =
-    {
-        loader_path              = nil,   -- 加载器提供且已校验的路径；缺失时使用身份记录中的搜索路径。
-        permit_id                = nil,   -- Controller 发放的首次加载许可；失败或完成后会消费/取消。
-        cache_snapshot           = nil,   -- require 前两个 package.loaded 槽的值；失败时原样恢复。
-        module_exports           = nil,   -- 本次加载得到的模块表；登记失败时用于撤销来源映射。
-        source_mapping_added     = false, -- 本次是否新增模块表到路径映射；仅撤销本次新增项。
-        module_declaration_added = false, -- 本次是否新增模块登记；失败时仅删除本次登记。
-    }
-    local result = flywow_result.success()
-
-    -- 已登记 Service 的普通首次加载先申请许可；本批清单新模块走专用登记通道。
+    local permit_id
     if module_state.registration_config and not module_state.declared_modules[host_relative_path]
         and not authorized_batch_id then
-        local called, answer = pcall(skynet.call, get_hotupgrade_handle(), "hotupgrade",
-            "begin_module_load", {host_relative_path = host_relative_path})
-        if not called then
-            result = flywow_result.failure("HU_RPC_FAILED", tostring(answer))
-        elseif type(answer) ~= "table" or type(answer.ok) ~= "boolean" then
-            result = flywow_result.failure("HU_RPC_FAILED", "begin_module_load 返回无效结果")
-        elseif not answer.ok then
-            result = answer
-        elseif type(answer.value) ~= "table" or type(answer.value.permit_id) ~= "string" then
-            result = flywow_result.failure("HU_RPC_FAILED", "begin_module_load 未返回许可 ID")
-        else
-            module_load_attempt.permit_id = answer.value.permit_id
+        local permit = call_controller("begin_module_load", {host_relative_path = host_relative_path})
+        if not permit.ok then
+            return permit
         end
+        if type(permit.value) ~= "table" or type(permit.value.permit_id) ~= "string" then
+            return flywow_result.failure("HU_RPC_FAILED", "begin_module_load 未返回许可 ID")
+        end
+        permit_id = permit.value.permit_id
     end
 
-    -- 许可成功后保存两个缓存槽，再验证并加载模块；后续失败据此原样回退。
-    if result.ok then
-        module_load_attempt.cache_snapshot =
+    -- 申请许可可能让出协程，在实际加载前保存两个缓存槽。
+    local attempt =
+    {
+        cache_snapshot =
         {
-            module          = package.loaded[require_name],   -- 调用方原始 require 名对应的缓存值。
-            canonical_alias = package.loaded[canonical_name], -- FlyWow 统一模块名对应的缓存值。
-        }
-        result = load_module_exports(module_identity, module_load_attempt)
-    end
-
-    -- 先写好本地缓存和模块声明，再向 Controller 登记，避免远端先看到尚未完成的加载。
+            module          = package.loaded[require_name],   -- 原始名称的旧值。
+            canonical_alias = package.loaded[canonical_name], -- 规范别名的旧值。
+        },
+    }
+    local result = load_module_exports(module_identity, attempt)
+    local added = false
     if result.ok then
-        package.loaded[canonical_name] = module_load_attempt.module_exports
-        if not module_state.declared_modules[host_relative_path] then
+        package.loaded[canonical_name] = attempt.module_exports
+        added = not module_state.declared_modules[host_relative_path]
+        if added then
             module_state.declared_modules[host_relative_path] =
-                {name = require_name, path = module_load_attempt.loader_path or module_identity.source_path}
-            module_load_attempt.module_declaration_added = true
+                {name = require_name, path = attempt.loader_path or module_identity.source_path}
         end
-
-        local command
-        local request
-        -- 按本次取得的普通许可或 Update 授权选择登记命令。
-        if module_load_attempt.permit_id then
-            command = "register_module"
-            request =
-            {
-                host_relative_path = host_relative_path,             -- 与申请许可时相同的宿主相对文件路径。
-                permit_id          = module_load_attempt.permit_id, -- 本次普通首次加载对应的许可 ID。
-            }
-        elseif authorized_batch_id and module_load_attempt.module_declaration_added then
-            command = "register_new_module"
-            request =
-            {
-                batch_id           = authorized_batch_id, -- 限定新模块登记属于当前 Update 批次。
-                host_relative_path = host_relative_path,  -- 本批 Service Patch 放行的宿主相对文件路径。
-            }
-        end
-        if command then
-            local called, answer = pcall(skynet.call, get_hotupgrade_handle(), "hotupgrade", command, request)
-            if not called then
-                result = flywow_result.failure("HU_RPC_FAILED", tostring(answer))
-            elseif type(answer) ~= "table" or type(answer.ok) ~= "boolean" then
-                result = flywow_result.failure("HU_RPC_FAILED", command .. " 返回无效结果")
-            else
-                result = answer
-            end
+        if permit_id then
+            result = call_controller("register_module",
+                {host_relative_path = host_relative_path, permit_id = permit_id})
+        elseif authorized_batch_id and added then
+            result = call_controller("register_new_module",
+                {host_relative_path = host_relative_path, batch_id = authorized_batch_id})
         end
     end
-
     if result.ok then
-        return flywow_result.success(module_load_attempt.module_exports)
+        return flywow_result.success(attempt.module_exports)
     end
 
-    -- 登记失败时回退缓存、来源映射和本地声明，并尽力取消仍在途的许可。
-    if module_load_attempt.cache_snapshot then
-        package.loaded[require_name] = module_load_attempt.cache_snapshot.module
-        package.loaded[canonical_name] = module_load_attempt.cache_snapshot.canonical_alias
+    -- 只撤销本次新增的映射和声明，已有合法缓存必须保留。
+    package.loaded[require_name] = attempt.cache_snapshot.module
+    package.loaded[canonical_name] = attempt.cache_snapshot.canonical_alias
+    if attempt.source_mapping_added then
+        module_state.module_sources[attempt.module_exports] = nil
     end
-
-    -- 缓存恢复后，逐项撤销本次加载新增的来源映射与模块声明。
-    if module_load_attempt.source_mapping_added then
-        module_state.module_sources[module_load_attempt.module_exports] = nil
-    end
-
-    -- 来源映射恢复后，再移除本次添加的本地模块声明。
-    if module_load_attempt.module_declaration_added then
+    if added then
         module_state.declared_modules[host_relative_path] = nil
     end
-
-    -- package.loaded、来源映射和模块声明已回退；若许可尚未消费，再请求 Controller 删除它。
-    if module_load_attempt.permit_id then
-        pcall(skynet.call, get_hotupgrade_handle(), "hotupgrade",
-            "cancel_module_load", {host_relative_path = host_relative_path, permit_id = module_load_attempt.permit_id})
+    if permit_id then
+        -- 尽力取消许可，保留引发回退的原始错误。
+        call_controller("cancel_module_load", {host_relative_path = host_relative_path, permit_id = permit_id})
     end
     return result
 end

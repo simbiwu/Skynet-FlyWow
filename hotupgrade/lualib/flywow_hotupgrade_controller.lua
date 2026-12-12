@@ -26,7 +26,7 @@ local hotupgrade_common = require "flywow_hotupgrade_common"
 ---@field lifecycle_gate_waiters? table<thread, boolean> Update 门禁暂停的创建或首次加载协程。
 ---@field unique_service_entries? table<string, FlyWowHotUpgradeUniqueServiceEntry> 唯一 Service 名到共享创建结果的映射。
 ---@field active_batch? FlyWowHotUpgradeBatch 当前唯一活动批次。
----@field last_batch? FlyWowHotUpgradeBatch 最近结束并供 status 查询的批次。
+---@field last_batch? FlyWowHotUpgradeBatchStatus 最近结束并供 status 查询的批次。
 ---@field initialize fun(controller_config: FlyWowHotUpgradeControllerConfig): FlyWowResult<nil> 校验路径并初始化唯一 Controller。
 ---@field finish_creation fun(self: FlyWowHotUpgradeController, service_handle: integer) 删除已结束的待登记记录并唤醒等待者。
 ---@field on_service_exit fun(self: FlyWowHotUpgradeController, service_handle: integer) 清理退出 Service 的登记、许可和等待关系。
@@ -60,7 +60,7 @@ local M =
     batch_sequence                 = nil,                 -- 本 Controller 生命周期内递增的批次序号，用来生成唯一批次 ID。
     lifecycle_gate_waiters         = nil,                 -- Update 起等待创建或首次模块加载的协程，终态时统一唤醒。
     unique_service_entries         = nil,                 -- 逻辑唯一 Service 名到在途结果/Service handle 的映射，仅限本 Controller。
-    active_batch                   = nil,                 -- 当前唯一活动批次；批次结束后移入 last_batch。
+    active_batch                   = nil,                 -- 当前唯一活动批次；结束后只保留查询结果。
     last_batch                     = nil,                 -- 最近结束批次的结果；更早批次不保留。
 }
 
@@ -157,12 +157,10 @@ end
 ---@field modules? FlyWowHotUpgradeModulePatch[] 本批读取并固定的普通模块源码；不携带文件恢复快照
 ---@field service_patches? table<string, FlyWowHotUpgradeServicePatchSource> 本批读取并固定的 Service Patch，重匹配直接复用
 ---@field phase string 本批当前阶段及终态
----@field service_results FlyWowHotUpgradeServiceResult[] 本批参与控制的 Service 结果；终态汇总并由 status 返回
 ---@field service_targets FlyWowHotUpgradeServiceTarget[] 本批匹配到的目标 Service 记录；Prepare 期间可增长，Update 前固定并保留参与记录
 ---@field files? FlyWowHotUpgradePatchFile[] 按部署顺序保存本批冻结的宿主文件，普通模块列表引用同一批文件记录
 ---@field old_sources? table<string, string|false> 按宿主相对路径保存部署前的源码；false 表示文件原本不存在，仅 Controller 用于恢复
 ---@field deployed_file_count integer 已顺序替换成功的正式文件数；Abort 只恢复 files 中这段前缀。
----@field target_service_count? integer 终态释放 service_targets 前保存的最终目标数；活动期间从目标列表计算
 ---@field current_service_handle? integer 当前或最近一次处理的业务 Service handle；status 对外返回此值
 ---@field waiter? thread 等待创建/登记或首次模块加载完成的批次协程
 ---@field error? FlyWowResult<any> 本批首个失败或恢复失败结果
@@ -196,28 +194,21 @@ function M.initialize(controller_config)
         return flywow_result.failure("HU_INVALID_OPTIONS", "需要 patch_path、root_path、service_path")
     end
 
-    -- 解析后的发布包根目录，以及 Native 解析失败时返回的错误码。
-    local patch_root_result = hotupgrade_native.resolve(controller_config.patch_path .. "/.")
-    local patch_root = patch_root_result.value
-    local code = not patch_root_result.ok and patch_root_result or nil
-    if not patch_root then
-        return flywow_result.failure(code.code, "Patch 根目录不可用")
+    local patch = hotupgrade_native.resolve(controller_config.patch_path .. "/.")
+    if not patch.ok then
+        return flywow_result.failure(patch.code, "Patch 根目录不可用")
     end
+    local patch_root = patch.value
 
-    -- 解析后的宿主根目录，以及路径解析失败时的 Native 错误信息。
-    local root_path_result = hotupgrade_native.resolve(controller_config.root_path .. "/.")
-    local root_path = root_path_result.value
-    local root_error = not root_path_result.ok and root_path_result or nil
-    if not root_path then
-        return flywow_result.failure(root_error.code, "宿主项目根目录不可用")
+    local root = hotupgrade_native.resolve(controller_config.root_path .. "/.")
+    if not root.ok then
+        return flywow_result.failure(root.code, "宿主项目根目录不可用")
     end
+    local root_path = root.value
 
-    -- 宿主内 Service 目录的真实路径，以及无效相对路径的错误信息。
-    local resolved_service_path_result = hotupgrade_native.resolve(root_path, controller_config.service_path)
-    local resolved_service_path = resolved_service_path_result.value
-    local service_error = not resolved_service_path_result.ok and resolved_service_path_result or nil
-    if not resolved_service_path then
-        return flywow_result.failure(service_error.code, "Service 相对目录无效: " .. controller_config.service_path)
+    local service = hotupgrade_native.resolve(root_path, controller_config.service_path)
+    if not service.ok then
+        return flywow_result.failure(service.code, "Service 相对目录无效: " .. controller_config.service_path)
     end
 
     -- 所有受管理 State 必须以同一份宿主根路径生成相对文件路径。
@@ -795,20 +786,16 @@ local function freeze_patch_files(controller, batch)
         return flywow_result.failure("HU_INVALID_PATCH", "需要相对 patch_root 的 patch_dir")
     end
 
-    -- 一次扫描并固定所选发布目录的文件列表；排序后按稳定顺序读取和匹配目标。
-    -- 发布目录中的 Lua 与 Service Patch 相对路径列表，以及扫描失败时的错误信息。
-    local paths_result = hotupgrade_native.list_lua(controller.patch_root, batch.patch_dir)
-    local paths = paths_result.value
-    local failure = not paths_result.ok and paths_result or nil
-    if not paths then
-        -- 转成 HotUpgrade 对外稳定的错误码，供管理调用方按 code 判断失败类型。
-        local code = failure.code
+    local scan = hotupgrade_native.list_lua(controller.patch_root, batch.patch_dir)
+    if not scan.ok then
+        local code = scan.code
         return flywow_result.failure(code,
             code == "HU_PATCH_EMPTY" and "发布包至少要有一个 .lua 或 Service .patch"
                 or "Patch 目录扫描失败: " .. batch.patch_dir)
     end
 
     -- 目录扫描成功后按相对路径排序，固定后续读取、部署和恢复顺序。
+    local paths = scan.value
     table.sort(paths)
 
     -- 保存本批目录中每个 Lua 文件的相对路径和新源码，正式部署及失败恢复都使用这里的固定内容。
@@ -824,14 +811,12 @@ local function freeze_patch_files(controller, batch)
     local service_prefix = controller.service_path .. "/"
     -- relative_path 是当前发布文件相对 Patch 目录的路径，用来读取文件并判定其类别。
     for _, relative_path in ipairs(paths) do
-        -- 当前文件的新源码，以及读取失败时 Native 返回的诊断。
-        local source_result = hotupgrade_native.read_file(controller.patch_root, batch.patch_dir .. "/" .. relative_path)
-        local source = source_result.value
-        local read_failure = not source_result.ok and source_result or nil
-        if source == nil or source == false then
-            return flywow_result.failure(source == false and "HU_FILE_NOT_FOUND" or read_failure.code,
-                "发布包读取失败: " .. batch.patch_dir .. "/" .. relative_path)
+        local path = batch.patch_dir .. "/" .. relative_path
+        local read = hotupgrade_native.read_file(controller.patch_root, path)
+        if not read.ok or read.value == false then
+            return flywow_result.failure(read.code or "HU_FILE_NOT_FOUND", "发布包读取失败: " .. path)
         end
+        local source = read.value
         -- 只编译不执行的检查结果；chunk 证明语法有效，syntax_error 用于报告无效源码。
         local chunk, syntax_error = load(hotupgrade_common.normalize_source(source), "@" .. relative_path, "t", {})
         if not chunk then
@@ -958,13 +943,12 @@ local function load_and_snapshot_batch_files(controller, batch)
     -- 旧内容只由 Controller 持有，避免随普通模块文件记录发给目标 Service。
     batch.old_sources = {}
     for _, file in ipairs(batch.files) do
-        local old_source_result = hotupgrade_native.read_file(controller.root_path, file.host_relative_path)
-        local old_source = old_source_result.value
-        local read_failure = not old_source_result.ok and old_source_result or nil
-        if old_source == nil then
-            return flywow_result.failure(read_failure.code, "文件准备失败: " .. file.host_relative_path)
+        local result = hotupgrade_native.read_file(controller.root_path, file.host_relative_path)
+        if not result.ok then
+            return flywow_result.failure(result.code, "文件准备失败: " .. file.host_relative_path)
         end
-        batch.old_sources[file.host_relative_path] = old_source
+        -- false 表示原文件不存在，恢复时需要删除新增文件。
+        batch.old_sources[file.host_relative_path] = result.value
     end
     return flywow_result.success()
 end
@@ -1018,12 +1002,9 @@ local function deploy_batch_files(controller, batch)
 
     -- 按清单顺序安装；遇到首个失败即停止，只有下标不超过部署进度的文件需要恢复。
     for index, file in ipairs(batch.files) do
-        local file_written_result = hotupgrade_native.replace_file(
-            controller.root_path, file.host_relative_path, file.source)
-        local file_written = file_written_result.value
-        local write_failure = not file_written_result.ok and file_written_result or nil
-        if not file_written then
-            return flywow_result.failure(write_failure.code, "部署失败: " .. file.host_relative_path)
+        local result = hotupgrade_native.replace_file(controller.root_path, file.host_relative_path, file.source)
+        if not result.ok then
+            return flywow_result.failure(result.code, "部署失败: " .. file.host_relative_path)
         end
         batch.deployed_file_count = index
     end
@@ -1169,20 +1150,41 @@ local function finish_batch(controller, batch)
     batch.phase = batch.error and "RECOVERY_REQUIRED" or "COMPLETED"
 end
 
---- 生成批次最终查询结果，释放批次源码和恢复快照，并重新开放等待入口。
---- 最后保存 last_batch、清空 active_batch，再唤醒生命周期等待者。
----@param controller FlyWowHotUpgradeController 保存 active_batch、last_batch 和等待协程的 Controller。
----@param batch FlyWowHotUpgradeBatch 已完成或已恢复的活动批次；本函数汇总结果并把它转存为 last_batch。
----@return nil 批次成为 last_batch，active_batch 清空。
+--- 仅取查询所需字段，运行中的批次尚无逐目标终态结果。
+---@param batch FlyWowHotUpgradeBatch 当前批次。
+---@return FlyWowHotUpgradeBatchStatus 不持有候选源码、目标列表或恢复快照。
+local function batch_status_record(batch)
+    return
+    {
+        batch_id                = batch.batch_id,               -- 发布身份。
+        phase                   = batch.phase,                  -- 查询时的阶段。
+        target_service_count    = #batch.service_targets,       -- 包含尚未参与的匹配目标。
+        current_service_handle  = batch.current_service_handle, -- 当前或最近处理的目标。
+        error                   = batch.error,                  -- 批次级诊断。
+        service_results         = {},                           -- 仅在收尾时填入参与目标的结果。
+        succeeded_service_count = 0,                            -- 已成功的参与目标数。
+        failed_service_count    = 0,                            -- 已失败的参与目标数。
+    }
+end
+
+--- 收尾时只汇总一次，历史查询不再扫描目标或保留运行数据。
+---@param controller FlyWowHotUpgradeController 保存最近终态的控制器。
+---@param batch FlyWowHotUpgradeBatch 已完成发布或恢复的批次。
+---@return nil
 local function complete_batch(controller, batch)
-    -- service_targets 仍持有参与状态和恢复结果；先汇总到终态 service_results，再释放目标和源码快照。
+    local record = batch_status_record(batch)
     for _, service_target in ipairs(batch.service_targets) do
         if service_target.participated then
             -- 该目标已记录的最后结果；若尚无目标结果，则用批次失败原因生成结果。
             local service_result = service_target.hotupgrade_result or (batch.error
                 and flywow_result.failure("HU_BATCH_ABORTED", "本批失败，已尝试恢复")
                 or flywow_result.success())
-            batch.service_results[#batch.service_results + 1] =
+            if service_result.ok then
+                record.succeeded_service_count = record.succeeded_service_count + 1
+            else
+                record.failed_service_count = record.failed_service_count + 1
+            end
+            record.service_results[#record.service_results + 1] =
             {
                 service_handle   = service_target.service_handle, -- 该条结果对应的目标 Service。
                 hotupgrade_result = service_result,              -- 目标最后一次控制步骤的 FlyWowResult。
@@ -1190,15 +1192,7 @@ local function complete_batch(controller, batch)
         end
     end
 
-    -- 活动目标列表即将释放，终态 status 仍需保留最终匹配数量。
-    batch.target_service_count = #batch.service_targets
-    batch.service_targets = nil
-    batch.files = nil
-    batch.old_sources = nil
-    batch.deployed_file_count = nil
-    batch.modules = nil
-    batch.service_patches = nil
-    controller.last_batch = batch
+    controller.last_batch = record
     controller.active_batch = nil
     controller:wake_lifecycle()
 end
@@ -1276,7 +1270,6 @@ function M:begin(request)
         patch_dir            = request.path,                                          -- 相对 patch_root 的发布目录；begin 接受时固定并从此冻结源码。
         phase                = "WAITING_CREATIONS",                                   -- run_batch 推进；生命周期门禁和 status 视图据此生成。
         deployed_file_count  = 0,                                                     -- 顺序部署已完成的文件数；失败时只恢复这段文件。
-        service_results      = {},                                                    -- 保存每个目标 Service 的最终结果，供 status 返回成功/失败明细。
         service_targets      = {},                                                    -- 保存本批实际需要执行控制命令的 Service；Update 前确定，终态后释放。
     }
     self.active_batch = batch
@@ -1350,36 +1343,14 @@ local function handle_status_request(controller, request)
         return flywow_result.success({lifecycle = lifecycle, recovery_required = recovery_required})
     end
 
-    -- 指定身份优先匹配活动批次，否则只允许查询最近终态；不将另一批次结果冒充本次响应。
-    local requested_batch = controller.active_batch and controller.active_batch.batch_id == request.batch_id and controller.active_batch or controller.last_batch
-    if not requested_batch or requested_batch.batch_id ~= request.batch_id then
+    local batch_status
+    if controller.active_batch and controller.active_batch.batch_id == request.batch_id then
+        batch_status = batch_status_record(controller.active_batch)
+    elseif controller.last_batch and controller.last_batch.batch_id == request.batch_id then
+        batch_status = controller.last_batch
+    else
         return flywow_result.failure("HU_BATCH_MISSING", "仅保留活动及最近终态批次")
     end
-
-    -- 活动期间结果列表为空，计数自然为 0；终态直接统计保留的结果快照。
-    local succeeded_service_count = 0 -- 本批成功的终态目标数。
-    local failed_service_count    = 0 -- 本批失败的终态目标数。
-    for _, service_result in ipairs(requested_batch.service_results) do
-        if service_result.hotupgrade_result.ok then
-            succeeded_service_count = succeeded_service_count + 1
-        else
-            failed_service_count = failed_service_count + 1
-        end
-    end
-
-    -- 确认查询到目标批次后，组装终态计数和逐 Service 结果。
-    ---@type FlyWowHotUpgradeBatchStatus
-    local batch_status =
-    {
-        batch_id = requested_batch.batch_id, -- 本次查询对应的发布批次身份。
-        phase = requested_batch.phase, -- 批次当前或最终阶段。
-        succeeded_service_count = succeeded_service_count, -- 已成功完成更新的目标 Service 数量。
-        failed_service_count = failed_service_count, -- 更新或恢复失败的目标 Service 数量。
-        target_service_count = requested_batch.service_targets and #requested_batch.service_targets or requested_batch.target_service_count, -- 当前目标列表长度或已释放列表前保存的终态数量。
-        current_service_handle = requested_batch.current_service_handle, -- 当前或最近一次推进 Prepare、Update 或 Finish 时记录的目标。
-        service_results = requested_batch.service_results, -- 各目标 Service 的控制结果及错误详情。
-        error = requested_batch.error, -- 批次级失败或恢复报告；不作为下一批门禁。
-    }
     return flywow_result.success(
     {
         record = batch_status, -- 指定 batch_id 对应的当前或终态发布记录。
