@@ -14,11 +14,11 @@ SAMPLE = ROOT / "gateway/sample"
 OUTPUT = ROOT / "build/gateway-sample-ci"
 
 
-def run() -> None:
-    """CI 或维护者调用，生成协议后依次验收两种传输，任一失败抛出并保留日志。"""
-    OUTPUT.mkdir(parents=True, exist_ok=True)
+def prepare_protocol(output: Path) -> Path:
+    """样例与慢读回归各自生成独立的协议产物，返回描述文件路径。"""
+    output.mkdir(parents=True, exist_ok=True)
     protocol = SERVER.parent / "shared/protocol"
-    descriptor = OUTPUT / "world.pb"
+    descriptor = output / "world.pb"
     subprocess.run([
         str(SERVER / "third_party/protoc-36.2/bin/protoc"),
         "-I", str(protocol), "-I", str(SAMPLE / "proto"),
@@ -29,9 +29,15 @@ def run() -> None:
         "python3", str(ROOT / "gateway/tools/generate_gateway_registry.py"),
         "--proto", str(SAMPLE / "proto/world.proto"),
         "--envelope-type", ".battle.transport.v1.Envelope",
-        "--output", str(OUTPUT / "world_registry.lua"),
+        "--output", str(output / "world_registry.lua"),
     ], check=True)
 
+    return descriptor
+
+
+def run() -> None:
+    """生成协议后依次验收两种传输，任一失败抛出并保留日志。"""
+    descriptor = prepare_protocol(OUTPUT)
     # OS 环境经 Skynet 配置加载器进入各 Service，避免依赖调用者当前目录。
     env = os.environ.copy()
     env.update({

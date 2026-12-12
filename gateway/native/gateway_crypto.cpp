@@ -1,5 +1,5 @@
 // 职责：使用 OpenSSL 3 EVP 执行 Gateway P-256/HKDF/HMAC 握手，不实现自有密码算法。
-// 边界：FlyWow Native Lua Binding；输入固定握手字节，输出 challenge/ready 或 nil,error。
+// 边界：FlyWow Native Lua Binding；输入固定握手字节，输出包含 challenge/ready 的 FlyWowResult。
 // 生命周期：challenge 构建函数局部持有并释放私钥；Lua userdata 独占证明密钥和摘要，close/__gc 擦除，不共享可变 scratch。
 // 不负责：不访问 Socket、Skynet、业务、登录或文件；私钥和 secret 不返回 Lua 字符串。
 #include "lua_binding.h"
@@ -339,7 +339,7 @@ int verify(lua_State *state)
 
 /// Gateway 关闭连接或完成握手时幂等释放密码资源。
 /// @param state 索引 1 是仍由 Lua 持有的 userdata；仅清理内部资源。
-/// @return 无 Lua 返回值；userdata 类型错误按 Binding 错误合同返回。
+/// @return Binding 内部无成功载荷；注册边界发布 FlyWowResult<nil>，类型错误发布失败结果。
 // 不释放 userdata 内存；重复调用只将 active 置 false 并重新清零数组，GC 随后负责析构。
 int close(lua_State *state)
 {
@@ -353,35 +353,39 @@ int close(lua_State *state)
     clearCryptoContext(crypto_context);
     return lua_binding.returnValues();
 }
+
 /// 将 Binding 内部返回栈发布为唯一 FlyWowResult；不暴露内部诊断对。
 /// @param state 借用 Lua 栈，Binding 回调完成后只构造普通结果表。
 /// @return 一个结果；create 成功载荷包含 context/challenge，verify 为 bytes，close 为空。
 template <int (*Function)(lua_State *)> int resultCallback(lua_State *state)
 {
-    const int  count  = LuaBinding::nativeCallback<Function>(state);
-    const bool failed = count == 2 && lua_isnil(state, -2);
+    // 只解释本模块的三种成功栈尾：close 无载荷，verify 为 [READY]，
+    // create_context 为 [userdata, challenge]。三者失败都返回 [nil, error]。
+    const int  result_count       = LuaBinding::nativeCallback<Function>(state);
+    const int  binding_result_top = lua_gettop(state); // 压入结果表前固定栈顶，后续取值不随压栈偏移。
+    const bool failed             = result_count == 2 && lua_isnil(state, binding_result_top - 1);
     lua_createtable(state, 0, 3);
     lua_pushboolean(state, !failed);
     lua_setfield(state, -2, "ok");
     if (failed)
     {
-        lua_getfield(state, -2, "code");
+        lua_getfield(state, binding_result_top, "code");
         lua_setfield(state, -2, "code");
-        lua_getfield(state, -2, "message");
+        lua_getfield(state, binding_result_top, "message");
         lua_setfield(state, -2, "message");
     }
-    else if (count == 2)
+    else if (result_count == 2)
     {
         lua_createtable(state, 0, 2);
-        lua_pushvalue(state, -4);
+        lua_pushvalue(state, binding_result_top - 1);
         lua_setfield(state, -2, "context");
-        lua_pushvalue(state, -3);
+        lua_pushvalue(state, binding_result_top);
         lua_setfield(state, -2, "challenge");
         lua_setfield(state, -2, "value");
     }
-    else if (count == 1)
+    else if (result_count == 1)
     {
-        lua_pushvalue(state, -2);
+        lua_pushvalue(state, binding_result_top);
         lua_setfield(state, -2, "value");
     }
     return 1;

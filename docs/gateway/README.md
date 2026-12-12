@@ -100,13 +100,13 @@ Gateway 不按请求条数维护每秒接纳窗口，也不根据全实例请求
 
 TCP 使用 uint16 big-endian 长度和 Envelope bytes；Gateway 在读取完整 body 前校验 TCP 长度头。固定协议上限 65535 字节限制单条业务 Envelope 的大小，不限制底层传输层接收内存，也不提供传输内存硬上限。WebSocket 使用明文 `ws`，TLS/WSS 由宿主外部终止；底层使用 Skynet 固定 http.websocket，复用相同 Envelope 和 registry。WebSocket 的 ping/pong、fragment 和 close frame 由底层 transport 处理；TCP 应用层心跳由宿主协议按 command 定义。
 
-收到 Skynet 非零写缓冲 warning 时，Gateway 摘除对应连接并执行强制传输关闭；size=0 为恢复通知，忽略。固定 Skynet 首次约在 1 MiB 积压时告警，该机制不是精确内存硬上限。
+收到 Skynet 非零写缓冲 warning 时，Gateway 摘除对应连接，先用 socket.shutdown 丢弃待发送积压，再清理 Socket/WebSocket 本地记录；size=0 为恢复通知，忽略。固定 Skynet 首次约在 1 MiB 积压时告警，该机制不是精确内存硬上限。
 
-握手、读取和空闲期限均以毫秒配置。Worker 为每条连接在堆中登记最早生效的期限，每 100ms 检查堆顶。握手总期限从连接接纳开始，握手确认后切换到业务空闲期限。TCP 帧头和帧体分别使用读取期限，WebSocket 的读取期限覆盖 HTTP Upgrade。完整客户端业务消息刷新空闲时间，传输层 ping/pong 和服务端 Push 不刷新。
+握手、读取和空闲期限均以毫秒配置。Worker 为每条连接在堆中登记最早生效的期限，每 100ms 检查堆顶；相同的有效截止时间不重复调整堆。握手总期限从连接接纳开始，握手确认后切换到业务空闲期限。TCP 在帧头和帧体读取前分别登记期限，无等待的解码和投递期间不反复切换堆项，WebSocket 的读取期限覆盖 HTTP Upgrade。完整客户端业务消息刷新空闲时间，传输层 ping/pong 和服务端 Push 不刷新。
 
 ## 连接广播
 
-connection_id=0 的广播只作用于当前 Gateway 实例。多 Gateway 节点的全局广播由上层节点管理器负责向每个 Gateway 实例分别发送 send_data。Gateway 不保存跨节点业务状态。
+connection_id=0 的广播只作用于当前 Gateway 实例。每个 Worker 编码一次 Envelope，TCP 还会为本次发送拼一次长度头，所有目标复用完整帧。多 Gateway 节点的全局广播由上层节点管理器负责向每个 Gateway 实例分别发送 send_data。Gateway 不保存跨节点业务状态。
 
 ## 启动失败与重试
 

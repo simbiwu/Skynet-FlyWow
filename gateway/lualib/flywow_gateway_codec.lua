@@ -268,7 +268,7 @@ function M.encode_response(command_id, version, response)
         )
     end
 
-    -- 外层结构成功后交给调用方检查版本和 command。
+    -- 完整出站字节交给 Worker 检查帧长并提交传输。
     return flywow_result.success(envelope_or_error)
 end
 

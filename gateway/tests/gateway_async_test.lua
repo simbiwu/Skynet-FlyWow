@@ -7,6 +7,7 @@ local services = {} -- handle -> 分发器及独立依赖，模拟同 Node 的�
 local queue = {} -- 待投递的跨 Service 消息，避免用同步递归掩盖真实异步顺序。
 local closed = {} -- Socket 替身记录已关闭 fd。
 local writes = {} -- Socket 替身按 fd 收集出站帧。
+local readers = {} -- TCP 会话每次等待时挂起，由用例按 fd 提交下一段数据。
 local received = {} -- Handler 收到的解码请求和断开通知。
 local next_handle = 10 -- Worker 创建时分配的可区分 handle。
 local now_tick = 0 -- 所有 Service 使用的单调 Tick，每 Tick 为 10ms。
@@ -74,7 +75,13 @@ create_service = function(handle, filename)
     skynet.wait = function() coroutine.yield() end
     skynet.wakeup = function(thread) awakened = thread end
     skynet.sleep = function() coroutine.yield() end
-    skynet.fork = function(fn) service.timer = coroutine.create(fn) end
+    skynet.fork = function(fn)
+        if service.timer then
+            service.reader = coroutine.create(fn)
+        else
+            service.timer = coroutine.create(fn)
+        end
+    end
     skynet.newservice = function(name)
         assert(name == "flywow_gateway_worker")
         next_handle = next_handle + 1
@@ -102,7 +109,7 @@ create_service = function(handle, filename)
         }
         return 0
     end
-    local socket = {} -- 此测试用 WebSocket 驱动数据路径，TCP 的真实分帧由集成场景覆盖。
+    local socket = {} -- 按 fd 驱动 WS 回调或 TCP 定长读，真实网络由集成场景覆盖。
     socket.listen = function(host, port)
         if pause_stage == "listen" then
             coroutine.yield()
@@ -110,7 +117,9 @@ create_service = function(handle, filename)
         return 100, host, port
     end
     socket.start = function(fd, callback)
-        accepts = callback
+        if callback then
+            accepts = callback
+        end
         if pause_stage == "start_listener" then
             coroutine.yield()
         end
@@ -122,13 +131,24 @@ create_service = function(handle, filename)
     local ws = {}
     ws.accept = function(_, handler) service.ws = handler; return true end
     ws.is_close = function(fd) return closed[fd] == true end
-    ws.close = socket.close_fd
+    ws.close = function(fd)
+        closed[fd] = true
+        if pause_stage == "close" then
+            coroutine.yield(fd)
+        end
+    end
+    socket.warning = function() end
+    socket.read = function(_, size)
+        return coroutine.yield(size)
+    end
     ws.write = function(fd, bytes)
         writes[fd] = writes[fd] or {}
         table.insert(writes[fd], bytes)
         return true
     end
+    socket.write = ws.write
     local handshake = {}
+    handshake.expected_size = function() return 1 end
     handshake.init = function() return result.success() end
     handshake.accept = function() return { phase = "hello", started_ms = now_tick * 10 } end
     handshake.ready = function(context) return context.phase == "ready" end
@@ -306,4 +326,94 @@ for index, stage in ipairs({"create", "initialize", "listen", "start_listener"})
     assert(coroutine.resume(stopper))
     assert(stop_result.ok and coroutine.status(stopper) == "dead")
 end
+-- 同一 Worker 停机时，第一个关闭挂起，另一个连接先由 WS 回调摘除。
+config.worker_count = 1
+config.max_clients = 3
+create_service(200, "gateway/service/flywow_gateway.lua")
+assert(dispatch(200, 8, 1, "start", config).ok)
+local worker = services[next_handle] -- 本实例只有一个 Worker，遍历顺序不影响选择。
+for fd = 30, 32 do
+    accepts(fd, "stop")
+end
+drain()
+pause_stage = "close"
+local stopping = coroutine.create(function()
+    return dispatch(200, 8, 1, "stop")
+end)
+local paused, first_fd = coroutine.resume(stopping)
+assert(paused and closed[first_fd])
+local other_fd = first_fd == 30 and 31 or 30 -- 在首次关闭恢复前从索引删除的另一条连接。
+worker.ws.close(other_fd)
+pause_stage = nil
+local resumed, summary = coroutine.resume(stopping)
+assert(resumed and summary.ok and summary.value.closed_connections == 2)
+for fd = 30, 32 do
+    assert(fd == other_fd or closed[fd])
+end
+drain()
+
+-- 按真实 Worker 的读协程推进模拟时钟，检查头和正文分别计时、空闲上限与关闭后的迟到读取。
+config.transport = "tcp"
+config.read_timeout_ms = 100
+config.idle_timeout_ms = 150
+config.handshake_timeout_ms = math.maxinteger
+create_service(201, "gateway/service/flywow_gateway.lua")
+assert(dispatch(201, 8, 1, "start", config).ok)
+local tcp_worker = services[next_handle] -- 当前 Worker 持有定时协程和独立的读协程。
+assert(coroutine.resume(tcp_worker.timer))
+
+--- 向指定读协程交付上次请求的字节，并核对下一次等待的长度。
+---@param fd integer 当前测试连接，由监听回调登记。
+---@param bytes? string 上次等待的完整字节，首次启动不传入。
+---@param expected? integer 下一次等待的字节数，退出后为 nil。
+---@return nil 读取异常或等待长度不符时中止测试。
+local function advance_read(fd, bytes, expected)
+    local ok, size = coroutine.resume(readers[fd], bytes)
+    assert(ok and size == expected, tostring(size))
+end
+
+for fd = 40, 41 do
+    accepts(fd, "tcp")
+    drain()
+    readers[fd] = tcp_worker.reader
+    advance_read(fd, nil, 2)
+    advance_read(fd, "\0\1", 1)
+    advance_read(fd, "h", 2)
+    assert(writes[fd][1] == "\0\5ready")
+end
+drain()
+-- 从正常入站消息取得实例身份，测试不依赖 epoch 的内部拼接格式。
+advance_read(40, "\0\1", 1)
+advance_read(40, "x", 2)
+drain()
+local inbound = received[#received] -- 刚投递的业务请求提供当前实例身份。
+assert(inbound.command == "send_data" and inbound.source == next_handle)
+outbound.gateway_epoch = inbound.args[1].gateway_epoch
+outbound.connection_id = 0
+outbound.data = {value = string.rep("x", 65535)}
+dispatch(201, 99, 0, "send_data", outbound)
+drain()
+assert(writes[40][2] == "\255\255" .. outbound.data.value and writes[41][2] == writes[40][2])
+
+-- 第 80ms 两条连接都进入正文等待。第 100ms 旧头期限不应生效。
+now_tick = now_tick + 8
+advance_read(40, "\0\1", 1)
+advance_read(41, "\0\1", 1)
+now_tick = now_tick + 2
+assert(coroutine.resume(tcp_worker.timer))
+assert(not closed[40] and not closed[41])
+advance_read(40, "x", 2)
+drain()
+
+-- 只有完整消息刷新空闲时间。41 在 150ms 空闲到期，40 在 200ms 新头读取到期。
+now_tick = now_tick + 5
+assert(coroutine.resume(tcp_worker.timer))
+assert(closed[41] and not closed[40])
+advance_read(41, "x", nil)
+now_tick = now_tick + 5
+assert(coroutine.resume(tcp_worker.timer))
+assert(closed[40])
+advance_read(40, "\0\1", nil)
+drain()
+assert(dispatch(201, 8, 1, "stop").value.closed_connections == 0)
 print("GATEWAY_ASYNC_UNIT_OK")

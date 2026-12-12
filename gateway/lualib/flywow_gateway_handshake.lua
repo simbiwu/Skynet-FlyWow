@@ -77,6 +77,7 @@ function M.expired(context)
         return false
     end
 
+    -- 所有握手阶段共用首次接纳时刻，收到新帧不会延长总期限。
     local elapsed_ms = module_state.read_clock_ms() - context.started_ms -- 自接纳起经过的毫秒数。
     return elapsed_ms >= module_state.gateway_config.handshake_timeout_ms
 end
@@ -145,22 +146,20 @@ function M.receive(context, bytes)
 
         -- 固定 Native 接口返回结果表，成功载荷包含 context/challenge；意外异常由会话边界处理。
         local created = module_state.crypto_module.create_context(bytes)
-        local crypto_context = created.ok and created.value.context -- 密码对象及挑战；失败时第二项是 Native 诊断。
-        if not crypto_context then
+        if not created.ok then
             M.close(context)
-            local native_error = created -- Native 结果的 code/message；保留给 Gateway 记录实际失败原因。
             return flywow_result.failure(
                 "HANDSHAKE_CRYPTO",
                 "Native failed to create the challenge",
                 {
-                    native_code = native_error.code, -- Native 指出的具体密码操作失败码。
-                    native_message = native_error.message, -- 不含密钥或输入字节的 Native 诊断文本。
+                    native_code = created.code, -- Native 指出的具体密码操作失败码。
+                    native_message = created.message, -- 不含密钥或输入字节的 Native 诊断文本。
                 }
             )
         end
 
         -- Native 成功后把 userdata 交给连接 context，再推进到 proof 阶段。
-        context.crypto_context = crypto_context
+        context.crypto_context = created.value.context
         context.phase = "proof"
         return flywow_result.success(
         {
@@ -172,17 +171,14 @@ function M.receive(context, bytes)
     -- proof 阶段校验客户端 HMAC；成功只生成 READY，Socket 写入仍由 Gateway 决定。
     if context.phase == "proof" then
         local verified = context.crypto_context:verify(bytes)
-        local ready_bytes = verified.value
-        local native_error = verified -- 完整 SERVER_READY；失败时第二项为 Native 的 code/message。
-        if not ready_bytes then
-            ---@cast native_error table
+        if not verified.ok then
             M.close(context)
             return flywow_result.failure(
                 "HANDSHAKE_PROOF",
                 "Native rejected the client proof",
                 {
-                    native_code = native_error.code, -- 区分证明不匹配与底层密码操作失败。
-                    native_message = native_error.message, -- 交给 Gateway 日志的失败原因，不含证明字节。
+                    native_code = verified.code, -- 区分证明不匹配与底层密码操作失败。
+                    native_message = verified.message, -- 交给 Gateway 日志的失败原因，不含证明字节。
                 }
             )
         end
@@ -191,7 +187,7 @@ function M.receive(context, bytes)
         context.phase = "confirm"
         return flywow_result.success(
         {
-            response_bytes = ready_bytes, -- 发送给客户端的 SERVER_READY 证明 bytes。
+            response_bytes = verified.value, -- 发送给客户端的 SERVER_READY 证明 bytes。
             needs_confirmation = true, -- 仅 transport 写成功后 Gateway 才能提交 ready。
         })
     end

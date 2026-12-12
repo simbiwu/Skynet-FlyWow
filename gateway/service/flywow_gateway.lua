@@ -17,7 +17,7 @@ local module_state =
     epoch              = nil,        -- 每次 Service 启动的新身份，隔离旧进程迟到响应。
     connection_workers = {},         -- connection_id -> 接管连接的 Worker；接纳时登记，释放时删除。
     connection_count   = 0,          -- Listener 已占用的配额数，含待 Worker 接管及握手中的连接。
-    worker_handles    = {}          -- 已就绪的 Worker handle；start 完成监听后交付，stop 取出并清空。
+    worker_handles     = {},          -- 已就绪的 Worker handle；start 完成监听后交付，stop 取出并清空。
 }
 
 local module_handler = {}
@@ -99,7 +99,6 @@ local function on_accept(fd, peer)
     module_state.connection_workers[connection_id] = worker_handle
     module_state.connection_count = module_state.connection_count + 1
     skynet.send(worker_handle, "lua", "accept_client", fd, peer, connection_id)
-
 end
 
 --- 宿主统一向 Gateway 提交单播或广播；入口只定位 Worker，编码和网络写入由 Worker 完成。
@@ -337,7 +336,6 @@ function module_handler.on_stop()
         first_close_error = first_close_error or worker_stop_result.message
     end
 
-
     -- 停止阶段会尽力关闭全部 fd；底层任一关闭失败都通过单一稳定错误返回。
     module_state.connection_workers = {}
     module_state.phase = "stopped"
@@ -354,9 +352,7 @@ function module_handler.on_stop()
             }
         )
     end
-
 end
-
 
 --- Worker 归还配额时更新 Listener 持有的接纳计数。
 ---@param connection_id integer Worker 首次摘除时归还的连接编号，用于删除其路由。

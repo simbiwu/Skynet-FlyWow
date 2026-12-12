@@ -4,10 +4,6 @@
 
 ---@alias GatewayTransport "tcp"|"websocket"
 
----@class GatewayNativeError
----@field code string Native 参数、证明或生命周期错误码。
----@field message string 诊断文本；不得解析它决定握手流程。
-
 ---@class GatewayCryptoContext
 ---@field close fun(self: GatewayCryptoContext): FlyWowResult<nil> 清除 Native 握手资源。
 ---@field verify fun(self: GatewayCryptoContext, proof: string): FlyWowResult<string> 校验证明，成功 value 为 READY，失败携带稳定 code/message。
@@ -26,10 +22,9 @@
 ---@field handshake HandshakeContext 当前连接独占的握手状态。
 ---@field connection_id integer Gateway 单调递增逻辑连接编号。
 ---@field fd integer Gateway 独占的底层 Socket fd；不传给业务。
----@field peer string Listener 收到的对端地址，供 Worker 接入 WebSocket 使用。
 ---@field transport GatewayTransport 当前传输类型。
 ---@field closed boolean 是否已从连接表摘除。
----@field read_started_ms? integer TCP 定长读取或 WebSocket Upgrade 的单调毫秒起点，nil 表示没有等待中的读取。
+---@field deadline_ms? integer 最近一次写入超时堆的绝对毫秒期限，用于跳过相同期限的重复调整。
 ---@field last_message_at_ms? integer 握手确认或最近一条完整客户端业务消息的单调毫秒读数，用于判断业务空闲。
 
 ---@alias GatewayEventKind "open"|"ready"|"close"|"error"|"warning"

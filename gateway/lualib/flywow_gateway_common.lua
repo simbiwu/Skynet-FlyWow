@@ -7,8 +7,7 @@ local websocket = require "http.websocket"
 -- WebSocket Close 帧状态码见 RFC 6455 §7.4.1 和 IANA WebSocket Close Code Registry。
 local WEBSOCKET_GOING_AWAY = 1001
 local M = {}
-M.MAX_FRAME_BYTES = 0xffff -- TCP uint16 长度头决定的业务 Envelope 上限；TCP/WS
-
+M.MAX_FRAME_BYTES = 0xffff -- TCP uint16 长度头决定的业务 Envelope 上限，TCP 和 WebSocket 共用。
 
 --- 把连接、协议和传输边界事件写入 Skynet 日志；不向其它 Service 转发诊断消息。
 --- event 只含诊断文本和连接编号，不包含业务 payload；日志输出不 yield。
@@ -38,8 +37,11 @@ function M.detach_connection(module_state, connection, reason)
     module_state.timeout_heap:remove(connection)
     module_state.handshake_module.close(connection.handshake)
     module_state.connections[connection.connection_id] = nil
-    module_state.connections_by_fd[connection.fd] = nil
+    if connection.transport == "websocket" then
+        module_state.connections_by_fd[connection.fd] = nil
+    end
 
+    -- 本地连接索引已失效，通知 Listener 归还配额。
     skynet.send(module_state.gateway_handle, "lua", "connection_released", connection.connection_id)
 
     -- 连接身份已从 Gateway 索引移除后通知 handler，避免它继续把数据关联到已关闭连接。
@@ -65,13 +67,19 @@ end
 ---@param module_state table Worker 持有的状态，用于摘除连接并通知 Listener 和业务 handler。
 ---@param connection GatewayConnection|nil Worker 登记的连接，已摘除时直接返回。
 ---@param reason? string 可选的关闭日志说明。
+---@param force? boolean 写缓冲告警时为 true，先丢弃发送积压，再清理本地传输记录。
 ---@return nil 完成关闭或连接已摘除。
-function M.close_connection(module_state, connection, reason)
+function M.close_connection(module_state, connection, reason, force)
     if not M.detach_connection(module_state, connection, reason) then
         return
     end
 
     ---@cast connection -nil
+    -- 普通 close 会等待发送缓冲排空；告警要求直接丢弃积压，随后仍须清理 Lua/WS 记录。
+    if force then
+        socket.shutdown(connection.fd)
+    end
+
     -- 按连接接管状态选择 WebSocket close、已登记 Socket close 或未登记 fd 的 close_fd。
     if connection.transport == "websocket" and not websocket.is_close(connection.fd) then
         websocket.close(connection.fd, WEBSOCKET_GOING_AWAY, "closed")

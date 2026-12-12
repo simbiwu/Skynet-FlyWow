@@ -5,18 +5,18 @@ local module_state =
 {
     worker_state = nil, -- 当前 Worker 的状态引用，供回调定位和关闭连接。
     message_handler = nil, -- Worker 登记的应用帧处理回调。
-    set_read_started_ms = nil, -- Worker 登记的读取期限回调。
+    update_deadline = nil, -- Worker 登记的读取期限回调。
 }
 
 --- Worker 启动时登记状态引用和消息回调，供 Skynet 的 WebSocket 回调使用。
 ---@param worker_state table Worker 的运行状态；传输回调读取 phase、按 fd 查找连接，并用它清理连接。
 ---@param message_handler fun(connection: GatewayConnection, payload: string): FlyWowResult<nil> Worker 提供的握手和业务消息处理入口。
----@param set_read_started_ms fun(connection: GatewayConnection, read_started_ms: integer|nil) Worker 提供的读取期限更新入口。
+---@param update_deadline fun(connection: GatewayConnection, read_started_ms: integer|nil) Worker 提供的读取期限更新入口。
 ---@return nil 保存引用，供当前 Worker 的 WebSocket 会话复用。
-function M.init(worker_state, message_handler, set_read_started_ms)
+function M.init(worker_state, message_handler, update_deadline)
     module_state.worker_state = worker_state
     module_state.message_handler = message_handler
-    module_state.set_read_started_ms = set_read_started_ms
+    module_state.update_deadline = update_deadline
 end
 
 --- 处理已由 Skynet 完成拼帧的 WebSocket message；底层库负责 Upgrade、mask、fragment 与 ping/pong。
@@ -41,8 +41,8 @@ function M.message(id, payload, opcode)
     if opcode ~= "binary" then
         gateway_common.log_event(
         {
-            kind          = "error",
-            code          = "TEXT_MESSAGE_REJECTED",
+            kind          = "error", -- 拒绝非二进制消息。
+            code          = "TEXT_MESSAGE_REJECTED", -- 区分消息类型错误与协议解码错误。
             message       = "only binary WebSocket messages are accepted", -- 客户端使用了未支持的文本帧。
             connection_id = connection.connection_id, -- 当前连接的逻辑编号，用于关联诊断。
         }
@@ -71,7 +71,7 @@ function M.handshake(id)
     end
 
     -- 只结束 Upgrade 读取期限，应用握手仍从接入时记录的 started_ms 起算。
-    module_state.set_read_started_ms(connection, nil)
+    module_state.update_deadline(connection, nil)
 end
 
 --- 底层 WebSocket 关闭时摘除 Gateway 连接，移除其期限并归还配额。
@@ -92,9 +92,9 @@ function M.error(id, message)
 
     gateway_common.log_event(
     {
-        kind          = "error",
-        code          = "WEBSOCKET_ERROR",
-        message       = tostring(message),
+        kind          = "error", -- 底层传输错误。
+        code          = "WEBSOCKET_ERROR", -- 标识 WebSocket 会话失败。
+        message       = tostring(message), -- 保留底层诊断文本。
         connection_id = connection and connection.connection_id or id, -- 连接已摘除时用底层 fd 关联诊断。
     }
     )
@@ -124,7 +124,8 @@ function M.warning(ws_object, size)
         }
         )
 
-        gateway_common.close_connection(module_state.worker_state, connection, "server backpressure")
+        -- 非零告警要求丢弃积压，普通关闭仍会尝试排空发送缓冲。
+        gateway_common.close_connection(module_state.worker_state, connection, "server backpressure", true)
     end
 end
 
