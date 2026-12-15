@@ -100,6 +100,17 @@ bool readContext(LuaBinding &lua_binding, LuaNavigationContext *&output)
     return true;
 }
 
+// 每次调用只取一次快照，调用方持有到所有借用的 Profile 使用结束。
+NavigationProfileSnapshotPtr readProfileSnapshot(LuaBinding &binding)
+{
+    auto profiles = NavigationProfileRegistry::instance().snapshot();
+    if (!profiles)
+    {
+        binding.setError("INVALID_AGENT", "navigation profiles are not loaded");
+    }
+    return profiles;
+}
+
 // 对本次调用取得的不可变快照二分查找；快照由调用方持有到导航操作结束。
 const flywow_navigation::NavigationProfile *
 findNavigationProfile(LuaBinding &lua_binding, const NavigationProfileSnapshot &profiles,
@@ -354,7 +365,7 @@ int load_navigation_profiles(lua_State *state)
     return lua_binding.returnValues(true);
 }
 
-/// new_context(map_id[,air_limits])：固定地图；owner 独占动态状态，Profile 在地面操作时读取。
+/// new_context(map_id[,air_limits[,ground_limits]])：固定地图；owner 独占动态状态，Profile 在地面操作时读取。
 int new_context(lua_State *state)
 {
     LuaBinding    lua_binding(state);
@@ -397,7 +408,20 @@ int new_context(lua_State *state)
         }
     }
 
-    auto created = flywow_navigation::NavigationContext::create(found.value, air);
+    // 第二个参数继续只控制空中查询；仅配置地面时调用方显式传 nil 占位。
+    flywow_navigation::GroundLimits ground;
+    if (!lua_binding.isNoneOrNil(3))
+    {
+        LuaTable limits;
+        if (!lua_binding.readTable(3, limits) ||
+            !limits.readOptionalValue("expanded", ground.expanded) ||
+            !limits.readOptionalValue("nodes", ground.nodes))
+        {
+            return lua_binding.pushError();
+        }
+    }
+
+    auto created = flywow_navigation::NavigationContext::create(found.value, air, ground);
     if (!created.ok())
     {
         return lua_binding.pushError(flywow_navigation::navErrorName(created.error),
@@ -428,10 +452,9 @@ bool readPathQuery(LuaBinding &lua_binding, PathQuery &query)
         return false;
     }
 
-    query.profiles = NavigationProfileRegistry::instance().snapshot();
+    query.profiles = readProfileSnapshot(lua_binding);
     if (query.profiles == nullptr)
     {
-        lua_binding.setError("INVALID_AGENT", "navigation profiles are not loaded");
         return false;
     }
     query.profile = findNavigationProfile(lua_binding, *query.profiles, unit_id);
@@ -439,7 +462,22 @@ bool readPathQuery(LuaBinding &lua_binding, PathQuery &query)
            readWorldPosition(lua_binding, 4, query.target);
 }
 
-/// find_path(unit_id,start,end,self_id)：同步规划，返回独占 Path/cursor。
+// 地面和空中路径共用同一 Lua 所有权边界。失败保留领域错误，成功把路径移入独占 userdata。
+int returnPath(LuaBinding &binding, flywow_navigation::NavResult<flywow_navigation::Path> &&result)
+{
+    if (!result.ok())
+    {
+        return binding.pushError(flywow_navigation::navErrorName(result.error), result.detail);
+    }
+    LuaPath *path = nullptr;
+    if (!binding.newUserdata(kPathMeta, path, std::move(result.value)))
+    {
+        return binding.pushError();
+    }
+    return binding.returnValues(path);
+}
+
+/// find_path(unit_id,start,end,self_id[,allow_partial])：同步规划，返回独占 Path/cursor。
 int find_path(lua_State *state)
 {
     LuaBinding    lua_binding(state);
@@ -456,16 +494,7 @@ int find_path(lua_State *state)
     const DynamicNavigationPolicy policy{};
     auto                          result = flywow_navigation::GridPathfinder::findPath(
         *query.owner->context, agent, query.start, query.target, policy, allow_partial);
-    if (!result.ok())
-    {
-        return lua_binding.pushError(flywow_navigation::navErrorName(result.error), result.detail);
-    }
-    LuaPath *path = nullptr;
-    if (!lua_binding.newUserdata(kPathMeta, path, std::move(result.value)))
-    {
-        return lua_binding.pushError();
-    }
-    return lua_binding.returnValues(path);
+    return returnPath(lua_binding, std::move(result));
 }
 
 /// find_path_to_range：搜索进入指定通用中心距范围的可站立位置；不定义战斗规则。
@@ -487,16 +516,7 @@ int find_path_to_range(lua_State *state)
     const DynamicNavigationPolicy policy{};
     auto                          result = flywow_navigation::GridPathfinder::findPathToRange(
         *query.owner->context, agent, query.start, query.target, range_mm, policy, allow_partial);
-    if (!result.ok())
-    {
-        return lua_binding.pushError(flywow_navigation::navErrorName(result.error), result.detail);
-    }
-    LuaPath *path = nullptr;
-    if (!lua_binding.newUserdata(kPathMeta, path, std::move(result.value)))
-    {
-        return lua_binding.pushError();
-    }
-    return lua_binding.returnValues(path);
+    return returnPath(lua_binding, std::move(result));
 }
 
 /// find_path_to_unit_range：按双方导航半径寻找合法接近点；不接收战斗攻击距离。
@@ -520,10 +540,10 @@ int find_path_to_unit_range(lua_State *state)
         return binding.pushError();
     }
 
-    const auto profiles = NavigationProfileRegistry::instance().snapshot();
+    const auto profiles = readProfileSnapshot(binding);
     if (profiles == nullptr)
     {
-        return binding.pushError("INVALID_AGENT", "navigation profiles are not loaded");
+        return binding.pushError();
     }
     const auto *mover_profile  = findNavigationProfile(binding, *profiles, mover_unit_id);
     const auto *target_profile = findNavigationProfile(binding, *profiles, target_unit_id);
@@ -536,14 +556,7 @@ int find_path_to_unit_range(lua_State *state)
     auto                  result = flywow_navigation::GridPathfinder::findPathToUnitRange(
         *owner->context, mover, start, *target_profile, target, DynamicNavigationPolicy{},
         allow_partial);
-    if (!result.ok())
-    {
-        return binding.pushError(flywow_navigation::navErrorName(result.error), result.detail);
-    }
-    LuaPath *path = nullptr;
-    return binding.newUserdata(kPathMeta, path, std::move(result.value))
-               ? binding.returnValues(path)
-               : binding.pushError();
+    return returnPath(binding, std::move(result));
 }
 
 // 出生与移动本次调用持有 Registry 快照，handle 使用运行时 unit_instance_id。
@@ -558,10 +571,9 @@ bool readMoveAgent(LuaBinding &lua_binding, LuaNavigationContext *&owner,
         return false;
     }
 
-    profiles = NavigationProfileRegistry::instance().snapshot();
+    profiles = readProfileSnapshot(lua_binding);
     if (profiles == nullptr)
     {
-        lua_binding.setError("INVALID_AGENT", "navigation profiles are not loaded");
         return false;
     }
 
@@ -718,10 +730,10 @@ int advance_path(lua_State *state)
         return lua_binding.pushError();
     }
 
-    const auto profiles = NavigationProfileRegistry::instance().snapshot();
+    const auto profiles = readProfileSnapshot(lua_binding);
     if (profiles == nullptr)
     {
-        return lua_binding.pushError("INVALID_AGENT", "navigation profiles are not loaded");
+        return lua_binding.pushError();
     }
     const auto *profile = findNavigationProfile(lua_binding, *profiles, request.unit_id);
     if (profile == nullptr)
@@ -839,10 +851,10 @@ int unit_radius_mm(lua_State *state)
         return binding.pushError();
     }
 
-    const auto profiles = NavigationProfileRegistry::instance().snapshot();
+    const auto profiles = readProfileSnapshot(binding);
     if (profiles == nullptr)
     {
-        return binding.pushError("INVALID_AGENT", "navigation profiles are not loaded");
+        return binding.pushError();
     }
     const auto *profile = findNavigationProfile(binding, *profiles, unit_id);
     return profile == nullptr ? binding.pushError() : binding.returnValues(profile->radius_mm);
@@ -1107,13 +1119,7 @@ int find_air_path(lua_State *state)
 
     auto result = flywow_navigation::findAirPath(*owner->context, start, target, flight_y_mm, body,
                                                  {exclude_handle}, policy, range_mm);
-    if (!result.ok())
-        return lua_binding.pushError(flywow_navigation::navErrorName(result.error), result.detail);
-
-    LuaPath *path = nullptr;
-    if (!lua_binding.newUserdata(kPathMeta, path, std::move(result.value)))
-        return lua_binding.pushError();
-    return lua_binding.returnValues(path);
+    return returnPath(lua_binding, std::move(result));
 }
 /// 按已登记体积移动至 request.target。扫掠通过才提交，私有回调失败交给统一 Result 出口。
 int move_air(lua_State *state)

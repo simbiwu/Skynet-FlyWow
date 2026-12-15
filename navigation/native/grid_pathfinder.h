@@ -17,6 +17,8 @@ namespace flywow_navigation
 {
 // 调用顺序：findPath 规划路线，advancePath 按 Tick 预算推进；底层 moveUnit
 // 逐步复验和提交占位。只有 Path 并不能证明下一 Tick 的道路仍然空闲。
+// 所有地面搜索按 GroundLimits 独立计数，超限返回 kSearchBudgetExceeded。
+// allow_partial 只在完整搜索耗尽候选后生效，不能将预算不足转换为部分成功。
 class GridPathfinder final
 {
   public:
@@ -72,7 +74,7 @@ class GridPathfinder final
     /// @param policy 当前同步动态规则；其中指针和 user_data 的生命周期须覆盖本次调用。
     /// @param allow_partial 默认 false；开启后搜索耗尽时可返回有进展的 partial Path。
     /// @return 终点为命中范围的 Cell Center；参数非法、越界、无效 Agent 或不可达时返回 NavError。
-    /// @note 范围目标使用同一 Heap/Relax 主循环的 h=0 Dijkstra；不执行 I/O、加锁或 yield。
+    /// @note 范围 A* 用外接方框估计成本，按实际毫米距离判定到达；不执行 I/O、加锁或 yield。
     static NavResult<Path> findPathToRange(NavigationContext &context, const NavigationAgent &agent,
                                            const WorldPosition &start, const WorldPosition &target,
                                            std::uint32_t                  range_mm,

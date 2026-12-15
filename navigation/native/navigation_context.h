@@ -27,25 +27,34 @@ enum class CellDynamicEntryRule : std::uint8_t
     kBlock   = 2, // 禁止与其他单位重叠进入；空格仍可进入。
 };
 
+// 单次地面查询的独立上限。起点也计入，达到上限后仍允许使用已有节点。
+struct GroundLimits
+{
+    std::uint32_t expanded = 65535; // 允许出堆的节点数，含命中目标的那一次。
+    std::uint32_t nodes = 65535;    // 允许登记的不同格数，含 OPEN 和 CLOSED。
+};
+
 class NavigationContext final
 {
   public:
     struct NodeScratch
     {
-        std::uint32_t generation = 0; // 只有等于 query_generation_ 时其余字段才属于当前查询。
-        std::uint64_t g_cost = 0; // 起点到本格的累计整数成本；最大值表示当前查询尚未发现。
-        std::int32_t  parent_index = -1; // 最优前驱 node_index；-1 表示起点/未设置。
-        std::int32_t  heap_index   = -1; // 当前 node 在 binary heap 中的 slot；不在 heap 时为 -1。
+        std::uint64_t g_cost;           // 起点到本格的累计整数成本。
+        std::int32_t cell;              // 地图格号，用于坐标转换和稳定平局排序。
+        std::int32_t parent_index;      // 当前查询内的前驱下标，起点为 -1。
+        std::int32_t heap_index = -1;   // OPEN 堆槽位，出堆后为 -1。
+        std::int32_t next = -1;         // 同一索引桶中的上一条记录。
     };
 
-    // 为 map 分配一次 dense scratch；构造阶段会发生 O(cellCount) 内存分配。
+    // 首次地面搜索才按地图格数与预算的较小值准备缓冲区。
     // map 必须非空，cellCount 必须可由 int32 node_index 表示。
     explicit NavigationContext(std::shared_ptr<const GridMap> map);
 
-    /// 创建带指定空中预算的会话。非法预算返回 INVALID_ARGUMENT，此时未分配 scratch 或登记会话。
+    /// 创建带独立地面、空中预算的会话。非法预算返回 INVALID_ARGUMENT，此时未分配 scratch 或登记会话。
     /// map 借用至验证通过；成功后的 Context 持有地图，调用方拥有返回的会话。
     static NavResult<std::unique_ptr<NavigationContext>>
-    create(std::shared_ptr<const GridMap> map, const AirLimits &limits);
+    create(std::shared_ptr<const GridMap> map, const AirLimits &limits,
+           const GroundLimits &ground = {});
 
     /// 转移已有会话和地图所有权；Registry 仍只登记一个有效 Context。
     NavigationContext(NavigationContext &&) noexcept = default;
@@ -63,13 +72,31 @@ class NavigationContext final
     /// 判断当前 Battle 在该格已有其他单位时是否允许重叠；越界返回 false。
     bool allowsDynamicEntry(const GridPos &grid) const noexcept;
 
-    // 开始一次新查询：递增 generation、清空 OPEN 堆，不扫描清零全部 Node。
-    // Generation 回卷时才 O(cellCount) 清零 generation 字段。
+    // 仅 kBlock 需要逐格查询占位，恢复最后一个格的默认规则后立即生效。
+    bool hasBlockedEntryCells() const noexcept
+    {
+        return !blocked_entry_cells_.empty();
+    }
+
+    // 首次调用预留搜索空间。后续查询复用容量，仅 generation 回卷时清空索引。
     void beginQuery();
 
-    // 取得 node_index 对应的当前查询 NodeScratch；首次触碰时按当前 generation 初始化。
-    // node_index 必须位于 [0, cellCount)；返回引用归本 Context 所有。
-    NodeScratch &touchNode(std::int32_t node_index);
+    // 以下搜索操作只供 GridPathfinder 在 beginQuery 后使用。格号必须属于当前地图。
+    // 按格号查找未发现的节点时返回 -1，不占用预算。
+    std::int32_t findQueryNode(std::int32_t cell) const noexcept;
+    // 仅登记已通过通行验证的新格。超过节点预算返回 -1，不改变搜索状态。
+    std::int32_t addQueryNode(std::int32_t cell, std::uint64_t cost, std::int32_t parent);
+    // 下标来自本轮登记或查找的成功结果，引用只在当前查询中有效。
+    NodeScratch &queryNode(std::int32_t index) noexcept
+    {
+        return nodes_[static_cast<std::size_t>(index)];
+    }
+    const GroundLimits &groundLimits() const noexcept
+    {
+        return ground_limits_;
+    }
+    // 仅计算节点、索引和堆的实际预留字节，不含分配器和动态占位。
+    std::size_t groundScratchBytes() const noexcept;
 
     // 只读访问共享静态地图；返回 shared_ptr 引用，不转移所有权。
     const std::shared_ptr<const GridMap> &map() const noexcept
@@ -87,7 +114,7 @@ class NavigationContext final
         return occupancy_;
     }
 
-    // OPEN 堆只存有效 node_index；容量在构造时按 cellCount 预留。
+    // OPEN 堆保存本次查询的紧凑下标，不直接存地图格号。
     std::vector<std::int32_t> &heapStorage() noexcept
     {
         return heap_;
@@ -106,7 +133,7 @@ class NavigationContext final
     // 调试/Benchmark：本次 A* 真正 Touch 的 Node 数。
     std::uint32_t visitedNodes() const noexcept
     {
-        return visited_nodes_;
+        return static_cast<std::uint32_t>(nodes_.size());
     }
 
     /// 首次空中操作才分配状态；当前 Context 单 owner，无 I/O/yield。
@@ -117,19 +144,28 @@ class NavigationContext final
     std::size_t     airMemoryBytes() const noexcept;
 
   private:
-    // 仅接受默认值或已验证的空中预算；分配全部会话资源成功后再登记。
-    NavigationContext(std::shared_ptr<const GridMap> map, const AirLimits &limits);
+    NavigationContext(std::shared_ptr<const GridMap> map, const AirLimits &limits,
+                      const GroundLimits &ground);
 
+    struct Bucket
+    {
+        std::uint32_t generation = 0; // 旧查询的 head 不可解引用。
+        std::int32_t head = -1;       // 链首在 nodes_ 中的下标。
+    };
+
+    // 以格号定位查询桶。仅在 beginQuery 后对合法地图格调用。
+    std::size_t bucketIndex(std::int32_t cell) const noexcept;
+    GroundLimits                   ground_limits_; // 构造时固定，所有地面入口共用。
+    std::vector<Bucket>            buckets_;       // 地图格号到当前查询节点的索引。
     std::unique_ptr<AirState>      air_;        // 按需创建；Context 析构统一释放。
     AirLimits                      air_limits_; // 不分配资源；首次空中操作后保持不变。
     std::shared_ptr<const GridMap> map_;        // 与 MapRegistry 共享 immutable GridMap 所有权。
     DynamicOccupancy               occupancy_;  // 当前 Battle 的真实动态 footprint 占用。
     std::vector<GridPos>
         blocked_entry_cells_;         // 仅保存禁止重叠的格，按 z、x 排序；allow/default 均移除。
-    std::vector<NodeScratch>  nodes_; // 每 Cell 一个 scratch record，本 Context 独占。
+    std::vector<NodeScratch>  nodes_; // 只保存本轮已发现的格，堆和前驱共用其下标。
     std::vector<std::int32_t> heap_;  // Binary Heap 的 node_index 存储，本 Context 独占。
     std::uint32_t             query_generation_ = 0; // 0 保留为“从未属于任何查询”。
-    std::uint32_t             visited_nodes_    = 0; // 本次查询 Touch 的唯一 Node 计数。
 };
 
 } // namespace flywow_navigation

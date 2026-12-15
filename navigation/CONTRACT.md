@@ -15,7 +15,7 @@ Native/Lua 使用整数毫米世界坐标 `{x_mm,y_mm,z_mm}`。X/Z 决定归格�
 | load_map(path[,airnav_path]) | {map_id,map_version,content_sha256} | 校验后按 map_id 替换当前地图；已有 Context 继续持有旧地图 |
 | `query_cell(id,version,worldPosition)` | Cell 查询 record | 只读查询；返回 grid 调试下标、高度、Area、Clearance、walkable |
 | load_navigation_profiles(profiles) | 成功布尔值 | 校验唯一非零 ID（允许空洞）后替换当前表；有活跃 Context 返回 PROFILES_IN_USE |
-| new_context(map_id[,air_limits]) | Context userdata | 固定当前地图；每场 Battle 独占 scratch 与动态占位，Profile 每次操作按 unit_id 查当前 Registry |
+| new_context(map_id[,air_limits[,ground_limits]]) | Context userdata | 固定当前地图；每场 Battle 独占 scratch 与动态占位，Profile 每次操作按 unit_id 查当前 Registry |
 | `context:set_cell_rule(x,z,rule)` | 成功布尔值 | 运行时设置当前 Battle 单格重叠规则；不影响其它 Context |
 | `context:find_path(...)` | Path userdata | 按 Agent 静态规则与当前动态事实规划路径 |
 | `context:find_path_to_range(...)` | Path userdata | 寻找可站立且进入目标范围的位置，不要求占据目标中心 |
@@ -35,9 +35,9 @@ Native/Lua 使用整数毫米世界坐标 `{x_mm,y_mm,z_mm}`。X/Z 决定归格�
 
 MapRegistry 按 map_id 只保存当前只读 GridMap；NavigationProfileRegistry 保存当前导航配置。启动时主动加载配置中的全部地图和完整导航 Profile 表。运行期 load_map 可替换当前地图；已有 Context 继续持有旧地图。load_navigation_profiles 仅在没有活跃 Context 时允许发布：任何尚未 close/析构的 Context（包括纯空中会话）都会返回 PROFILES_IN_USE，旧配置和占位保持不变。发布检查与 Context 登记/注销共用 Registry 锁。Profile 仍在每次同步操作时短暂持有并按 unit_id 二分查找，不为 Context 另存配置快照。UnitProfile 是独立 sharedata 业务配置，Native Navigation 不读取它。每个 Context 只拥有自己的 Node/Heap scratch、occupancy 和稀疏动态规则；单个 Context 必须由一个执行 owner 顺序使用，不同 Battle 不共享这些可变状态。
 
-静态 Clearance 是 Bake 后到障碍和边界的保守格距，动态单位不会重写它。动态 footprint 与可通行规则在规划和移动时另外验证；旧 Path 不能直接授权移动。Clearance、footprint、A*、区域 Dijkstra、smoothing 和逐格移动复验的推导、例子及不变量保留在对应源码注释中。
+静态 Clearance 是 Bake 后到障碍和边界的保守格距，动态单位不会重写它。动态 footprint 与可通行规则在规划和移动时另外验证；旧 Path 不能直接授权移动。Clearance、footprint、精确点及范围 A*、smoothing 和逐格移动复验的推导、例子及不变量保留在对应源码注释中。
 
-Context 构造按 Cell 数分配 dense scratch，地图变大和同时 Battle 增加都会增长内存。Registry 生命周期是 OS 进程；本版没有地图卸载 API。热更通过加载完整新对象并替换 Registry 当前指针，不原地修改只读对象；旧对象在引用它的 Context 结束后释放。map_version 仍是地图资产身份，也可用于协议请求校验，但不参与 Registry 选取地图。
+首次地面搜索按地图格数与 ground_limits.nodes 的较小值预留节点、索引桶和 OPEN 堆。后续复用容量，查询编号回卷时只清索引桶。动态占位只登记非空格，最后一个实体离开时删除格记录，哈希表桶容量可保留到会话关闭。Registry 生命周期是 OS 进程；本版没有地图卸载 API。热更通过加载完整新对象并替换 Registry 当前指针，不原地修改只读对象；旧对象在引用它的 Context 结束后释放。map_version 仍是地图资产身份，也可用于协议请求校验，但不参与 Registry 选取地图。
 
 ## Native Binding 实现边界
 
@@ -60,9 +60,17 @@ mover_unit_instance_id[, allow_partial]) 按双方当前 NavigationProfile 的�
 下界避免单位体型重叠，上界只补偿离散 Grid 的接近误差。该查询不接收攻击距离。
 Battle 独立按 UnitProfile.combat.attack_range_mm 判定是否攻击；该值是中心点间最大 XZ 距离。
 
+所有地面寻路入口共享同一套计数规则，每次查询独立计数。第三个参数 ground_limits 可省略，只配置地面时可调用 `navigation.new_context(map_id, nil, { expanded = 4096, nodes = 8192 })`。第二个参数仍只控制空中查询。两个地面字段均可省略，默认及上限均为 65535，非正整数或超过上限返回 INVALID_ARGUMENT。
+
+- expanded 按出堆计数，包含弹出起点与命中目标。nodes 按首次登记的不同格计数，包含起点与已关闭的格，降低已有成本不重复计数。
+- 恰好达到上限仍可完成当前操作。需要超额出堆或登记新格时返回 SEARCH_BUDGET_EXCEEDED，既不返回 partial 也不判为 NO_PATH。只有候选耗尽才能认定搜索完成但没有到达目标。调用方应退避或调整目标，同一地图、占位和预算下立即重复相同查询无法推进搜索。
+- 这些计数不限制单次 footprint 枚举、业务回调、平滑的耗时或每帧请求量。默认值是保护上限，需按实际地图、查询类型和帧耗时选择。绕障、密集阻挡和不可达查询仍可能耗尽预算。
+
+地面精确点、通用范围和单位接近共用八方向 A*。范围查询以目标所在格为中心，按 `floor((range_mm + floor(cell_size_mm / 2)) / cell_size_mm)` 构造方框半宽。所有合格格心都在框内。到方框的八方向最低成本只用于排序，框内的格仍须通过距离、内圈及通行检查。按 f、h、地图格号升序出堆，首个合格终点具有最低累计格移动成本。不同算法版本可能选择不同的等价路线。
+
 部分路径参数省略、nil、false 均关闭；错误类型返回 INVALID_ARGUMENT。
 成功载荷 Path 可调用 `path:status()`，该方法同样返回 FlyWowResult，其 value 为：`reached` 表示终点满足查询目标；`partial` 表示
-搜索耗尽后返回最接近目标中心的可达合法格（单位查询排除体型内部）。距离相同按
+完整搜索耗尽候选后返回最接近目标中心的可达合法格（单位查询排除体型内部）。距离相同按
 最低已走成本、稳定格子索引选择。默认关闭；非法参数、越界、非法起点不会转为成功。
 没有更接近目标的实际移动仍返回 NO_PATH。精确终点不可站立时默认返回
 END_NOT_NAVIGABLE；开启 partial 后继续搜索。查询状态与 advance_path 的执行状态独立。
@@ -118,7 +126,7 @@ A* 固定 1000/1414 直/斜成本、固定邻居顺序；同 f 优先较大 g，
 
 ## 空中资源和失败
 
-Context 单 owner 顺序使用；共享静态图不可变，不共享全局查询 scratch。未调用空中操作时不分配 AirState，ground 原 dense scratch 不变。空中节点/堆/排序索引/空桶缓存只按硬预算 reserve、复用，不按地图格数增加数组。动态对象和桶关联用有界排序结构，无退化 hash 假设；Context close/析构统一释放。
+Context 单 owner 顺序使用；共享静态图不可变，不共享全局查询 scratch。未调用空中操作时不分配 AirState，未启动地面搜索时也不分配地面搜索数组。空中节点/堆/排序索引/空桶缓存只按硬预算 reserve、复用，不按地图格数增加数组。动态对象和桶关联用有界排序结构，无退化 hash 假设；Context close/析构统一释放。
 
 |资源|默认/硬上限|
 |---|---:|

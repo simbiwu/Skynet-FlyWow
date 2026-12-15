@@ -93,6 +93,24 @@ assert((first:unit_radius_mm(1)).value == 0)
 assert((first:map_version()).value == 2)
 local start = { x_mm = 750, y_mm = 0, z_mm = 750 }
 local goal = { x_mm = 1750, y_mm = 0, z_mm = 1750 }
+-- 第三个参数控制地面查询。无效值在创建会话前拒绝，空中限制不影响地面。
+for _, limits in ipairs({ { nodes = 0 }, { expanded = 65536 }, { nodes = "1" } }) do
+    local invalid = navigation.new_context(17, nil, limits)
+    assert(not invalid.ok and invalid.code == "INVALID_ARGUMENT")
+end
+local limited = assert(navigation.new_context(17, nil, { expanded = 1 }).value)
+local exhausted = limited:find_path(1, start, goal, 1, true)
+assert(not exhausted.ok and exhausted.code == "SEARCH_BUDGET_EXCEEDED" and exhausted.value == nil)
+assert(limited:find_path(1, start, start, 1).ok)
+assert(limited:close().ok)
+local sparse = assert(navigation.new_context(17, { nodes = 1 }, { nodes = 1 }).value)
+local ranged = sparse:find_path_to_range(1, start, goal, 0, 1, true)
+assert(not ranged.ok and ranged.code == "SEARCH_BUDGET_EXCEEDED")
+assert(sparse:close().ok)
+local air_only_limit = assert(navigation.new_context(17, { expanded = 1 }).value)
+assert(air_only_limit:find_path(1, start, goal, 1).ok)
+assert(air_only_limit:close().ok)
+
 local placed = assert((first:place_unit(1, 1, { x_mm = 751, y_mm = 91, z_mm = 752 })).value)
 assert(placed.x_mm == 751 and placed.y_mm == 0 and placed.z_mm == 752)
 local moved = assert((first:move_unit(1, 1, placed, { x_mm = 754, y_mm = -91, z_mm = 755 })).value)

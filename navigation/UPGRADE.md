@@ -54,3 +54,13 @@ END_NOT_NAVIGABLE；开启 partial 后继续搜索。查询状态与 advance_pat
 全部模块函数、Context 与 Path 方法改为单个 FlyWowResult。旧的 `local value, err = api(...)` 改为先保存 result、判断 result.ok，再读取 result.value 或 result.code/message。Context.close 成功返回 FlyWowResult<nil>。空中推进失败的最后提交位置由 error.position 移到 result.details.position；不得丢弃该位置或假定失败没有副作用。
 
 Native C++ 的 NavResult、资产格式、错误码、成功载荷和生命周期保持原义。Lua 宿主、样例、类型与测试须同步升级，不保留旧返回格式适配器。
+
+## 地面搜索预算与稀疏占位
+
+原有 Lua 一参数、二参数调用可继续使用。第三个参数可单独降低地面 expanded 和 nodes，详见 [公开合同](CONTRACT.md)。旧调用也受默认上限约束，长距离或大面积不可达查询可能提前返回 SEARCH_BUDGET_EXCEEDED。接入方应保留错误码，不能记录为地形无路或部分成功。
+
+C++ 会话布局及搜索缓冲接口已变化。重新构建 Native 模块和链接该库的宿主，使用 NavigationContext::create(map, air, ground) 传入预算。堆和前驱使用单次查询内下标，不能再按地图格号访问节点。回滚时成套恢复模块、Lua 声明和依赖新参数的调用方，并重建会话，地图资产无需重烘焙。
+
+## 地面范围查询改用 A*
+
+通用范围和单位接近查询由 Dijkstra 改为带外接方框估计的 A*。接口、资产、目标距离和错误码不变。搜索顺序变化会影响预算是否耗尽、等成本路线和路点。依赖逐帧重算的宿主应固定 Native 版本，升级时不要在同一场战斗中混用两个版本。回滚时恢复原 Native 模块并重建会话。

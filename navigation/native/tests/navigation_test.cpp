@@ -594,12 +594,35 @@ void testSharedCellAndRadiusFootprint()
                                            }));
     assert(count == 2);
 
+    // 同格重登记仍把移动者排到最后，另一个实体的占位不受影响。
+    assert(ctx.occupancy().move(first.handle, small, GridPos{2, 2}).ok());
+    assert(ctx.occupancy().firstOccupantAt(GridPos{2, 2}) == second.handle);
     NavigationProfile large = Small();
     large.unit_id           = 2;
     large.radius_mm         = 500;
     assert(ctx.occupancy().isFootprintBlocked(large, GridPos{3, 2}, second.handle));
     assert(!ctx.occupancy().forEachFootprintCell(large, GridPos{4, 4},
                                                  [](const GridPos &) { return true; }));
+
+    // 默认允许重叠也不能允许身体越界，或跳过业务层对同格实体的拒绝。
+    const NavigationAgent wide{first.handle, &large};
+    const auto outside_goal = GridPathfinder::findPath(
+        ctx, wide, P(1250, 1250), P(2250, 1250), DynamicNavigationPolicy{});
+    assert(!outside_goal.ok() && outside_goal.error == NavError::kEndNotNavigable);
+    const auto denied = GridPathfinder::findPath(
+        ctx, wide, P(1250, 1250), P(1750, 1250), ExclusivePolicy());
+    assert(!denied.ok() && denied.error == NavError::kStartNotNavigable);
+
+    // 同一中心扩大半径后，越界移动必须保留旧范围。释放时删掉空格但保留共占者。
+    assert(ctx.occupancy().move(first.handle, large, GridPos{2, 2}).ok());
+    const auto outside = ctx.occupancy().move(first.handle, large, GridPos{4, 4});
+    assert(!outside.ok() && outside.error == NavError::kOutOfBounds);
+    assert(ctx.occupancy().firstOccupantAt(GridPos{3, 2}) == first.handle);
+    assert(ctx.occupancy().release(first.handle).ok());
+    assert(ctx.occupancy().firstOccupantAt(GridPos{2, 2}) == second.handle);
+    assert(!ctx.occupancy().firstOccupantAt(GridPos{3, 2}).valid());
+    assert(ctx.occupancy().release(second.handle).ok());
+    assert(!ctx.occupancy().isBlocked(GridPos{2, 2}, {}));
 }
 
 // 缓存 Path 生成后，两个对角侧格可能被其他单位占据；提交移动时仍必须拒绝切角。
@@ -674,6 +697,50 @@ void testRangeGoalUsesActualStartPosition()
     assert(inside.value.count() == 1);
     assert(inside.value.worldPoint(0).x_mm == 300);
 }
+// 180 格开阔直线能在较小预算内到达，范围 A* 不应向所有方向等距扩张。
+void testLongRangeSearch()
+{
+    auto map = MakeMap(512, 512);
+    auto context = NavigationContext::create(map, {}, GroundLimits{4096, 8192});
+    assert(context.ok());
+    auto &ctx = *context.value;
+    const auto profile = Small();
+    const NavigationAgent mover{{42}, &profile};
+    const auto start = P(128250, 128250);
+    const auto target = P(218250, 128250);
+    const auto path = GridPathfinder::findPathToRange(ctx, mover, start, target, 500, {});
+    assert(path.ok() && path.value.lengthMm() == 89500);
+    const auto again = GridPathfinder::findPathToRange(ctx, mover, start, target, 500, {});
+    assert(again.ok());
+    AssertSamePath(path.value, again.value);
+    const auto approach = GridPathfinder::findPathToUnitRange(ctx, mover, start, profile, target, {});
+    // 双方半径之和 400mm，外圈 1108mm。沿直线最早能停在距离目标 1000mm 处。
+    assert(approach.ok() && approach.value.lengthMm() == 89000);
+}
+
+// 方框角落在圆外。合法终点有多个时，选择累计成本最低的格，允许绕开昂贵地面。
+void testRangeCostAndBoundary()
+{
+    std::vector<NavCell> cells(25, NavCell{0, 1, 0, 10});
+    cells[Idx(5, 3, 2)].area_type = 1;
+    NavigationContext ctx(MakeMapFromCells(5, 5, std::move(cells)));
+    auto profile = Small();
+    profile.area_cost_permille[1] = 5000;
+    const NavigationAgent mover{{1}, &profile};
+    const auto path = GridPathfinder::findPathToRange(ctx, mover, P(250, 1250), P(2250, 1250),
+                                                      500, {});
+    assert(path.ok());
+    const auto end = path.value.worldPoint(path.value.count() - 1);
+    // 直行三步费用 7000；向上下任一侧走三直一斜只需 4414。
+    assert(end.x_mm == 2250 && (end.z_mm == 750 || end.z_mm == 1750));
+    const auto offset = GridPathfinder::findPathToRange(ctx, mover, P(250, 250), P(2000, 250),
+                                                        250, {});
+    assert(offset.ok() && offset.value.lengthMm() == 1500);
+    const auto huge = GridPathfinder::findPathToRange(ctx, mover, P(250, 250), P(2250, 2250),
+                                                      UINT32_MAX, {});
+    assert(huge.ok() && huge.value.count() == 1);
+}
+
 // 锁定负世界坐标使用 floor 归格，负数不等于越界。
 void testNegativeWorldCoordinates()
 {
@@ -821,6 +888,53 @@ void testUnitRangeAndPartial()
                 .ok());
 }
 
+// 四格直廊必须依次弹出四格。正反向重复查询覆盖同桶冲突、前驱回溯和旧代索引隔离。
+void testGroundSearchLimits()
+{
+    const auto map = MakeMap(4, 1);
+    const auto profile = Small();
+    const NavigationAgent mover{NavigationAgentHandle{1}, &profile};
+    const auto start = P(250, 250);
+    const auto goal = P(1750, 250);
+    auto exact = NavigationContext::create(map, {}, GroundLimits{4, 4});
+    assert(exact.ok() && exact.value->groundScratchBytes() == 0);
+    const auto forward = GridPathfinder::findPathStatic(*exact.value, profile, start, goal);
+    assert(forward.ok() && forward.value.lengthMm() == 1500 && exact.value->visitedNodes() == 4);
+    const auto bytes = exact.value->groundScratchBytes();
+    assert(bytes > 0);
+    const auto reverse = GridPathfinder::findPathStatic(*exact.value, profile, goal, start);
+    assert(reverse.ok() && reverse.value.lengthMm() == 1500);
+    assert(reverse.value.worldPoint(0).x_mm == goal.x_mm);
+
+    // 同一节点预算下扩大地图不应扩大搜索数组。
+    auto large = NavigationContext::create(MakeMap(512, 512), {}, GroundLimits{4, 4});
+    assert(large.ok());
+    assert(GridPathfinder::findPathStatic(*large.value, profile, start, start).ok());
+    assert(large.value->groundScratchBytes() == bytes);
+
+    for (const auto limits : {GroundLimits{3, 4}, GroundLimits{4, 3}})
+    {
+        auto result = NavigationContext::create(map, {}, limits);
+        assert(result.ok());
+        auto &ctx = *result.value;
+        assert(ctx.occupancy().move(mover.handle, profile, GridPos{0, 0}).ok());
+        const auto path = GridPathfinder::findPath(ctx, mover, start, goal, ExclusivePolicy(), true);
+        assert(!path.ok() && path.error == NavError::kSearchBudgetExceeded);
+        assert(ctx.visitedNodes() == limits.nodes);
+        assert(ctx.occupancy().firstOccupantAt(GridPos{0, 0}) == mover.handle);
+        // 失败后下轮重新计数，已用完预算的搜索不会污染短路径。
+        assert(GridPathfinder::findPathStatic(ctx, profile, start, P(750, 250)).ok());
+    }
+
+    // 唯一邻居不可通行，刚好耗尽预算同时 OPEN 为空，应报告已证实无路。
+    auto isolated = NavigationContext::create(map, {}, GroundLimits{1, 1});
+    assert(isolated.ok());
+    assert(isolated.value->occupancy().move({2}, profile, GridPos{1, 0}).ok());
+    const auto blocked =
+        GridPathfinder::findPath(*isolated.value, mover, start, goal, ExclusivePolicy());
+    assert(!blocked.ok() && blocked.error == NavError::kNoPath);
+}
+
 int main()
 {
     // 先验证基本坐标/通行，再验证平滑与动态状态，最后验证重复查询和并发隔离。
@@ -843,6 +957,8 @@ int main()
     testMoveRevalidatesDynamicCorner();
     testFindPathToOccupiedTargetRange();
     testRangeGoalUsesActualStartPosition();
+    testLongRangeSearch();
+    testRangeCostAndBoundary();
     testUnitRangeAndPartial();
     // 新范围/partial 查询没有共享 scratch；相同请求在独立 Context 可并行执行。
     std::vector<std::thread> range_threads;
@@ -855,6 +971,7 @@ int main()
         thread.join();
     }
     testNegativeWorldCoordinates();
+    testGroundSearchLimits();
     testDeterministicRepeatedQuery();
     testIndependentContextsConcurrent();
 

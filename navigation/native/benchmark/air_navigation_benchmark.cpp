@@ -71,9 +71,7 @@ void run(const char *name, unsigned width, unsigned height, unsigned wall, unsig
     }
 
     std::sort(times.begin(), times.end());
-    const auto dense =
-        map->cellCount() * (sizeof(NavigationContext::NodeScratch) + sizeof(std::int32_t) +
-                            sizeof(std::vector<NavigationAgentHandle>));
+    // 空中查询不应初始化地面搜索空间，按实际容量统计，不能按地图大小推算。
     std::cout << "AIR_BENCH case=" << name << " grid=" << width << "x" << height
               << " cell_mm=500 queries=10000 threads=1"
               << " static_intervals=" << wall << " dynamic_objects=" << objects
@@ -81,7 +79,8 @@ void run(const char *name, unsigned width, unsigned height, unsigned wall, unsig
               << " p95_us=" << times[9499] << " p99_us=" << times[9899]
               << " max_us=" << times.back() << " avg_expanded=" << expanded / 10000.0
               << " avg_buckets=" << buckets / 10000.0 << " avg_tests=" << tests / 10000.0
-              << " static_bytes=" << map->memoryBytes() << " ground_context_payload_est=" << dense
+              << " static_bytes=" << map->memoryBytes()
+              << " ground_scratch_bytes=" << ctx.groundScratchBytes()
               << " air_context_bytes_est=" << ctx.airMemoryBytes();
     for (auto &status : statuses)
         std::cout << " " << status.first << "=" << status.second;

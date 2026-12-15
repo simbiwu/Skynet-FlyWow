@@ -376,9 +376,6 @@ NavResult<AirSweepResult> sweep(NavigationContext &context, AirState &air_state,
     }
     return NavResult<AirSweepResult>::success(best);
 }
-// set/move 通过此处更新当前会话的动态盒及空间关联；所有普通失败在清旧前返回。
-// context 提供不可变地图，air_state 独占对象与桶；handle 是业务句柄，box 是待登记的闭合世界 AABB。
-// 不 yield、不跨线程共享；成功更新两份索引，参数/越界/容量失败保留旧状态，OOM 不承诺恢复。
 // 已归格 AABB 的闭区间覆盖范围；左/下边贴内部格线时同时覆盖相邻桶。
 struct AirBucketRange
 {
@@ -408,6 +405,9 @@ AirBucketRange airBucketRange(const GridMap &map, const AirBox &box)
                           map.worldToGrid(box.max).value);
 }
 
+// set/move 通过此处更新当前会话的动态盒及空间关联；所有普通失败在清旧前返回。
+// context 提供不可变地图，air_state 独占对象与桶；handle 是业务句柄，box 是待登记的闭合世界 AABB。
+// 不 yield、不跨线程共享；成功更新两份索引，参数/越界/容量失败保留旧状态，OOM 不承诺恢复。
 NavResult<bool> set(NavigationContext &context, AirState &air_state, NavigationAgentHandle handle,
                     const AirBox &box)
 {
@@ -438,6 +438,13 @@ NavResult<bool> set(NavigationContext &context, AirState &air_state, NavigationA
     if (old != air_state.objects.end())
     {
         previous = airBucketRange(*context.map(), old->second);
+        // 桶范围相同时只更新精确盒子，后续碰撞仍使用最新的三维边界。
+        if (previous.min.x == target.min.x && previous.min.z == target.min.z &&
+            previous.max.x == target.max.x && previous.max.z == target.max.z)
+        {
+            old->second = box;
+            return NavResult<bool>::success(true);
+        }
         old_count = previous.count();
     }
     if (air_state.links.size() - old_count + count > air_state.limits.links)
@@ -504,13 +511,90 @@ NavResult<WorldPosition> move(NavigationContext &context, AirState &air_state,
     return NavResult<WorldPosition>::success(target);
 }
 
+// points 接管已验证的非空路线。构造成本先从本次搜索预算扣除，平滑耗尽时保留剩余原边。
+NavResult<Path> finishAirPath(NavigationContext &context, std::vector<WorldPosition> points,
+                              AirBody body, NavigationAgentHandle exclude, AirPolicy policy)
+{
+    auto &air_state = context.airState();
+    const auto flight_y_mm = points.front().y_mm;
+    if (points.size() > air_state.limits.path_points)
+        return fail<Path>(NavError::kCapacityExceeded, "air path point capacity");
+    const auto construct_work = static_cast<std::uint32_t>(points.size() * 2);
+    if (construct_work > air_state.limits.tests - air_state.stats.tests)
+        return fail<Path>(NavError::kQueryBudgetExceeded,
+                          "air path construction budget exhausted");
+    air_state.stats.tests += construct_work;
+    const auto  count = points.size();
+    std::size_t write = 1, read = 1;
+    while (read < count)
+    {
+        // 从最远候选开始，失败时折半；避免逐点延长导致长路径 O(n²) 扫掠。
+        // 找到的捷径均完整验证；未尝试捷径的路段沿用已验证的原边。
+        auto candidate        = count - 1;
+        bool budget_exhausted = false;
+        while (candidate > read)
+        {
+            const auto shortcut =
+                sweep(context, air_state, points[write - 1], points[candidate], body, exclude,
+                      policy, &air_state.empty_cells);
+            if (!shortcut.ok())
+            {
+                if (shortcut.error != NavError::kQueryBudgetExceeded)
+                    return fail<Path>(shortcut.error, shortcut.detail.c_str());
+                budget_exhausted = true;
+                break;
+            }
+            if (shortcut.value.kind == AirHitKind::kClear)
+            {
+                read = candidate;
+                break;
+            }
+            candidate = read + (candidate - read) / 2;
+        }
+        if (budget_exhausted)
+        {
+            while (read < count)
+                points[write++] = points[read++];
+            break;
+        }
+        points[write++] = points[read++];
+    }
+    points.resize(write);
+    std::uint64_t length = 0;
+    for (std::size_t i = 1; i < points.size(); ++i)
+        length += airDistance(points[i - 1], points[i]);
+    Path path(std::move(points), length);
+    path.markAir(context.map(), flight_y_mm, body.radius_mm, body.half_height_mm);
+    return NavResult<Path>::success(std::move(path));
+}
+
+// 固定飞行高度，只比较 XZ 平面上的毫米距离，圆周也算到达。
+bool withinAirRange(WorldPosition point, WorldPosition target, std::uint32_t range_mm)
+{
+    const std::uint64_t dx = point.x_mm >= target.x_mm
+                                 ? unsignedDifference(point.x_mm, target.x_mm)
+                                 : unsignedDifference(target.x_mm, point.x_mm);
+    const std::uint64_t dz = point.z_mm >= target.z_mm
+                                 ? unsignedDifference(point.z_mm, target.z_mm)
+                                 : unsignedDifference(target.z_mm, point.z_mm);
+    // 圆范围判定用精确平方比较；不能把路径长度的 sqrt 向下取整误用于圆边界。
+    if (dx > range_mm || dz > range_mm)
+        return false;
+    const std::uint64_t square = std::uint64_t(range_mm) * range_mm;
+    return dz * dz <= square - dx * dx;
+}
+
 } // namespace
+
 std::uint64_t airDistance(WorldPosition a, WorldPosition b)
 {
     const std::uint64_t dx =
         a.x_mm < b.x_mm ? unsignedDifference(b.x_mm, a.x_mm) : unsignedDifference(a.x_mm, b.x_mm);
     const std::uint64_t dz =
         a.z_mm < b.z_mm ? unsignedDifference(b.z_mm, a.z_mm) : unsignedDifference(a.z_mm, b.z_mm);
+    // 轴向段直接取坐标差，省去整数开方。
+    if (dx == 0 || dz == 0)
+        return dx + dz;
     // 两个 i32 世界坐标之差至多 UINT32_MAX；平方和使用显式双字避免 uint64 溢出。
     auto                                    x = square(dx), z = square(dz);
     std::pair<std::uint64_t, std::uint64_t> total{
@@ -596,87 +680,21 @@ NavResult<Path> findAirPath(NavigationContext &context, WorldPosition start, Wor
         if (check.value.kind != AirHitKind::kClear)
             return fail<Path>(NavError::kEndNotNavigable, "air end blocked");
     }
-    // 仅在剩余预算内尝试捷径，其他路段沿已验证的原路线交付。
-    auto make = [&](std::vector<WorldPosition> points) -> NavResult<Path>
-    {
-        if (points.size() > air_state.limits.path_points)
-            return fail<Path>(NavError::kCapacityExceeded, "air path point capacity");
-        // 构造/长度整理的有界工作也由同一预算预留，平滑耗尽只保留已验证路线。
-        const auto construct_work = static_cast<std::uint32_t>(points.size() * 2);
-        if (construct_work > air_state.limits.tests - air_state.stats.tests)
-            return fail<Path>(NavError::kQueryBudgetExceeded,
-                              "air path construction budget exhausted");
-        air_state.stats.tests += construct_work;
-        const auto  count = points.size();
-        std::size_t write = 1, read = 1;
-        while (read < count)
-        {
-            // 从最远候选开始，失败时折半；避免逐点延长导致长路径 O(n²) 扫掠。
-            // 找到的捷径均完整验证；未验证的原路线边仍可直接保留。
-            auto candidate        = count - 1;
-            bool budget_exhausted = false;
-            while (candidate > read)
-            {
-                const auto shortcut =
-                    sweep(context, air_state, points[write - 1], points[candidate], body, exclude,
-                          policy, &air_state.empty_cells);
-                if (!shortcut.ok())
-                {
-                    if (shortcut.error != NavError::kQueryBudgetExceeded)
-                        return fail<Path>(shortcut.error, shortcut.detail.c_str());
-                    budget_exhausted = true;
-                    break;
-                }
-                if (shortcut.value.kind == AirHitKind::kClear)
-                {
-                    read = candidate;
-                    break;
-                }
-                candidate = read + (candidate - read) / 2;
-            }
-            if (budget_exhausted)
-            {
-                while (read < count)
-                    points[write++] = points[read++];
-                break;
-            }
-            points[write++] = points[read++];
-        }
-        points.resize(write);
-        std::uint64_t length = 0;
-        for (std::size_t i = 1; i < points.size(); ++i)
-            length += airDistance(points[i - 1], points[i]);
-        Path path(std::move(points), length);
-        path.markAir(context.map(), flight_y_mm, body.radius_mm, body.half_height_mm);
-        return NavResult<Path>::success(std::move(path));
-    };
-    auto within_range = [&](WorldPosition point)
-    {
-        const std::uint64_t dx = point.x_mm >= target.x_mm
-                                     ? unsignedDifference(point.x_mm, target.x_mm)
-                                     : unsignedDifference(target.x_mm, point.x_mm);
-        const std::uint64_t dz = point.z_mm >= target.z_mm
-                                     ? unsignedDifference(point.z_mm, target.z_mm)
-                                     : unsignedDifference(target.z_mm, point.z_mm);
-        // 圆范围判定用精确平方比较；不能把路径长度的 sqrt 向下取整误用于圆边界。
-        if (dx > range_mm || dz > range_mm)
-            return false;
-        const std::uint64_t square = std::uint64_t(range_mm) * range_mm;
-        return dz * dz <= square - dx * dx;
-    };
-    if (range_mm && within_range(start))
-        return make({start});
+    if (range_mm && withinAirRange(start, target, range_mm))
+        return finishAirPath(context, {start}, body, exclude, policy);
     check = sweep(context, air_state, start, target, body, exclude, policy, &air_state.empty_cells);
     // 范围查询只要求最终体积在地图内；目标中心可以靠边，不能由目标盒越界拒绝整个范围。
     const bool range_target_outside = range_mm && check.error == NavError::kOutOfBounds;
     if (!check.ok() && !range_target_outside)
         return fail<Path>(check.error, check.detail.c_str());
-    if (check.ok() && check.value.kind == AirHitKind::kClear && !same(start, target) &&
-        air_state.limits.path_points < 2)
-        return fail<Path>(NavError::kCapacityExceeded, "air direct path point capacity");
     if (check.ok() && check.value.kind == AirHitKind::kClear)
-        return make(same(start, target) ? std::vector<WorldPosition>{start}
-                                        : std::vector<WorldPosition>{start, target});
+    {
+        if (same(start, target))
+            return finishAirPath(context, {start}, body, exclude, policy);
+        if (air_state.limits.path_points < 2)
+            return fail<Path>(NavError::kCapacityExceeded, "air direct path point capacity");
+        return finishAirPath(context, {start, target}, body, exclude, policy);
+    }
 
     // 查询 scratch 首次 reserve，随后保持有界容量；不为地图所有格分配空中数组。
     air_state.nodes.clear();
@@ -724,10 +742,9 @@ NavResult<Path> findAirPath(NavigationContext &context, WorldPosition start, Wor
             i = (i - 1) / 2;
         }
     };
-    auto offer = [&](std::uint32_t cell, std::uint64_t g, std::int32_t parent) -> bool
+    // 调用方已排除无需松弛的节点。扫掠不修改 index，可复用查找位置直到插入。
+    auto offer = [&](auto it, std::uint32_t cell, std::uint64_t g, std::int32_t parent) -> bool
     {
-        auto     it = std::lower_bound(air_state.index.begin(), air_state.index.end(), cell,
-                                       [](const auto &v, std::uint32_t id) { return v.first < id; });
         unsigned id;
         if (it == air_state.index.end() || it->first != cell)
         {
@@ -742,8 +759,6 @@ NavResult<Path> findAirPath(NavigationContext &context, WorldPosition start, Wor
         else
         {
             id = it->second;
-            if (air_state.nodes[id].heap < 0 || air_state.nodes[id].g <= g)
-                return true;
             air_state.nodes[id].g      = g;
             air_state.nodes[id].f      = g + heuristic(cell);
             air_state.nodes[id].parent = parent;
@@ -757,7 +772,7 @@ NavResult<Path> findAirPath(NavigationContext &context, WorldPosition start, Wor
         return fail<Path>(check.error, check.detail.c_str());
     if (check.value.kind != AirHitKind::kClear)
         return fail<Path>(NavError::kNoPath, "air start-center connection blocked");
-    offer(origin, 0, -1);
+    offer(air_state.index.end(), origin, 0, -1);
     constexpr int dirs[8][2] = {{1, 0}, {0, 1},  {-1, 0},  {0, -1},
                                 {1, 1}, {-1, 1}, {-1, -1}, {1, -1}};
     // 每次展开唯一的堆顶节点。邻边通过扫掠后才登记或降低候选成本。
@@ -785,7 +800,7 @@ NavResult<Path> findAirPath(NavigationContext &context, WorldPosition start, Wor
         }
         const auto current = air_state.nodes[id];
         const auto point   = center(map, current.cell, flight_y_mm);
-        const bool reached = range_mm ? within_range(point) : current.cell == destination;
+        const bool reached = range_mm ? withinAirRange(point, target, range_mm) : current.cell == destination;
         if (reached)
         {
             if (!range_mm)
@@ -817,8 +832,8 @@ NavResult<Path> findAirPath(NavigationContext &context, WorldPosition start, Wor
                     return fail<Path>(NavError::kCapacityExceeded, "air path point capacity");
                 points.push_back(target);
             }
-            // 所有路线边已验证；不做无预算的额外捷径。逐边路线是合法的未平滑结果。
-            return make(std::move(points));
+            // 按剩余预算尝试捷径，原路线已逐边验证。
+            return finishAirPath(context, std::move(points), body, exclude, policy);
         }
         const auto x = current.cell % m.width, z = current.cell / m.width;
         for (auto &dir : dirs)
@@ -842,7 +857,7 @@ NavResult<Path> findAirPath(NavigationContext &context, WorldPosition start, Wor
                 return fail<Path>(check.error, check.detail.c_str());
             if (check.value.kind != AirHitKind::kClear)
                 continue;
-            if (!offer(cell, next_cost, std::int32_t(id)))
+            if (!offer(known, cell, next_cost, std::int32_t(id)))
             {
                 return fail<Path>(NavError::kSearchBudgetExceeded,
                                   "air touched-node capacity exhausted");
@@ -900,9 +915,13 @@ NavResult<PathAdvanceResult> advanceAirPath(NavigationContext    &context,
         if (cursor.segment_progress_mm > length)
             return fail<PathAdvanceResult>(NavError::kInvalidArgument,
                                            "air cursor progress invalid");
-        const AirFraction   current{cursor.segment_progress_mm, length ? length : 1};
-        const WorldPosition expected{interpolate(a.x_mm, b.x_mm, current), a.y_mm,
-                                     interpolate(a.z_mm, b.z_mm, current)};
+        WorldPosition expected = a;
+        if (cursor.segment_progress_mm != 0)
+        {
+            const AirFraction current{cursor.segment_progress_mm, length};
+            expected.x_mm = interpolate(a.x_mm, b.x_mm, current);
+            expected.z_mm = interpolate(a.z_mm, b.z_mm, current);
+        }
         if (!same(advance_result.position, expected))
             return fail<PathAdvanceResult>(NavError::kInvalidArgument,
                                            "air object moved away from cursor");

@@ -17,9 +17,8 @@ namespace flywow_navigation
 
 // 构造本 Battle 的空动态事实索引。
 // map：由 NavigationContext 共享且在本对象生命周期内保持有效的 immutable GridMap。
-// 返回/失败：无返回值；Cell 数量过大或内存不足按构造异常传播。
-// 不执行 I/O、加锁或 yield；构造时为 Cell 列表分配初始容器。
-DynamicOccupancy::DynamicOccupancy(const GridMap &map) : map_(map), occupants_(map.cellCount())
+// 空会话不创建每格列表，第一次登记时才分配。
+DynamicOccupancy::DynamicOccupancy(const GridMap &map) : map_(map)
 {
 }
 
@@ -32,47 +31,18 @@ std::size_t DynamicOccupancy::indexOf(const GridPos &grid) const noexcept
            static_cast<std::size_t>(grid.x);
 }
 
-// 查找指定句柄当前登记的 footprint。
-// handle：本 Context 内唯一的导航句柄。
-// 返回值：找到时返回本对象拥有的记录指针，否则返回 nullptr；不转移所有权。
-DynamicOccupancy::AgentFootprint *
-DynamicOccupancy::findFootprint(NavigationAgentHandle handle) noexcept
-{
-    for (AgentFootprint &footprint : footprints_)
-    {
-        if (footprint.handle == handle)
-        {
-            return &footprint;
-        }
-    }
-    return nullptr;
-}
-
-// const 版本的 footprint 查找；不修改动态事实。
-// handle：要查询的导航句柄。
-// 返回值：记录的只读借用指针，找不到时为 nullptr。
-const DynamicOccupancy::AgentFootprint *
-DynamicOccupancy::findFootprint(NavigationAgentHandle handle) const noexcept
-{
-    for (const AgentFootprint &footprint : footprints_)
-    {
-        if (footprint.handle == handle)
-        {
-            return &footprint;
-        }
-    }
-    return nullptr;
-}
-
 // 从一个 Cell 的实体列表中删除指定句柄。
 // grid：已确认在地图内的 Cell；handle：要删除的实体。
 // 失败条件：无显式错误返回；不存在时保持列表不变。
 void DynamicOccupancy::removeHandleAt(const GridPos &grid, NavigationAgentHandle handle)
 {
-    auto &occupants = occupants_[indexOf(grid)];
-    // remove 先将要保留的句柄挪到前面，并返回逻辑末尾；erase 才真正缩短 vector。
-    // 例如 [A,B,A] 删除 A 后只保留 B，不会清空同格其他实体。
-    occupants.erase(std::remove(occupants.begin(), occupants.end(), handle), occupants.end());
+    const auto cell = occupants_.find(indexOf(grid));
+    if (cell == occupants_.end())
+        return;
+    auto &list = cell->second;
+    list.erase(std::remove(list.begin(), list.end(), handle), list.end());
+    if (list.empty())
+        occupants_.erase(cell);
 }
 
 // 向一个 Cell 的实体列表加入句柄，并保持同一实体只有一份事实。
@@ -97,8 +67,8 @@ NavigationAgentHandle DynamicOccupancy::firstOccupantAt(const GridPos &grid) con
         return {};
     }
 
-    const auto &occupants = occupants_[indexOf(grid)];
-    return occupants.empty() ? NavigationAgentHandle{} : occupants.front();
+    const auto cell = occupants_.find(indexOf(grid));
+    return cell == occupants_.end() ? NavigationAgentHandle{} : cell->second.front();
 }
 
 // 判断 Cell 是否存在除 ignore_handle 外的动态实体。
@@ -107,19 +77,8 @@ NavigationAgentHandle DynamicOccupancy::firstOccupantAt(const GridPos &grid) con
 bool DynamicOccupancy::isBlocked(const GridPos        &grid,
                                  NavigationAgentHandle ignore_handle) const noexcept
 {
-    if (map_.tryCell(grid) == nullptr)
-    {
-        return true;
-    }
-
-    for (const NavigationAgentHandle handle : occupants_[indexOf(grid)])
-    {
-        if (handle != ignore_handle)
-        {
-            return true;
-        }
-    }
-    return false;
+    return !forEachOccupant(grid, [ignore_handle](NavigationAgentHandle handle)
+                            { return handle == ignore_handle; });
 }
 
 // 遍历 Agent 的完整 footprint，判断是否存在其他动态实体。
@@ -148,50 +107,73 @@ NavResult<bool> DynamicOccupancy::move(NavigationAgentHandle    handle,
                                         "invalid NavigationAgentHandle");
     }
 
-    // 先把整个目标覆盖范围收集完；半径较大的单位中心在图内，外围格仍可能越界。
-    // 此时局部 target_cells 可以丢弃，原 footprint 与各 Cell 列表保持原样。
-    std::vector<GridPos> target_cells;
-    const bool           valid_target = forEachFootprintCell(profile, target,
-                                                             [&](const GridPos &grid)
-                                                             {
-                                                       target_cells.push_back(grid);
-                                                       return true;
-                                                   });
+    auto current = footprints_.find(handle.value);
+    if (current != footprints_.end())
+    {
+        const auto &old = current->second;
+        if (old.center.x == target.x && old.center.z == target.z &&
+            old.radius_mm == profile.radius_mm)
+        {
+            // 业务复验已经通过。多实体同格时仍保持原先先删后加的顺序。
+            for (const GridPos &grid : old.cells)
+            {
+                auto &list = occupants_.at(indexOf(grid));
+                if (list.back() != handle)
+                {
+                    const auto pos = std::find(list.begin(), list.end(), handle);
+                    std::rotate(pos, pos + 1, list.end());
+                }
+            }
+            return NavResult<bool>::success(true);
+        }
+    }
+
+    // 完整收集后再改两份索引，越界时旧占位保持不变。
+    move_cells_.clear();
+    const bool valid_target = forEachFootprintCell(
+        profile, target,
+        [&](const GridPos &grid)
+        {
+            move_cells_.push_back(grid);
+            return true;
+        });
     if (!valid_target)
     {
         return NavResult<bool>::failure(NavError::kOutOfBounds,
                                         "dynamic target footprint is outside map");
     }
 
-    AgentFootprint *current = findFootprint(handle);
-    if (current == nullptr)
+    if (current == footprints_.end())
     {
-        // 首次 move：先把新记录准备好，再写入 Cell，避免半个新实体记录。
-        AgentFootprint new_footprint;
-        new_footprint.handle = handle;
-        new_footprint.cells  = std::move(target_cells);
-        // 参数与完整 footprint 已校验；普通失败不会留下半个实体，OOM 不要求恢复。
-        footprints_.push_back(std::move(new_footprint));
-        const AgentFootprint &committed = footprints_.back();
-        for (const GridPos &grid : committed.cells)
+        current = footprints_.try_emplace(handle.value).first;
+    }
+    auto &record = current->second;
+    // 单格独占者跨格时直接转移哈希节点和句柄列表。目标有人则仍按提交顺序追加。
+    if (record.cells.size() == 1 && move_cells_.size() == 1 &&
+        occupants_.at(indexOf(record.cells.front())).size() == 1)
+    {
+        auto cell = occupants_.extract(indexOf(record.cells.front()));
+        cell.key() = indexOf(target);
+        auto inserted = occupants_.insert(std::move(cell));
+        if (!inserted.inserted)
+        {
+            inserted.position->second.push_back(handle);
+        }
+    }
+    else
+    {
+        for (const GridPos &grid : record.cells)
+        {
+            removeHandleAt(grid, handle);
+        }
+        for (const GridPos &grid : move_cells_)
         {
             addHandleAt(grid, handle);
         }
-
-        return NavResult<bool>::success(true);
     }
-
-    // 例如旧 footprint 为 [A,B]，新范围为 [B,C]：必须清掉 A、保留一份 B、加入 C。
-    // 参数/越界失败已在前面返回；Context 由单 owner 顺序使用，清旧写新不需要事务容器。
-    for (const GridPos &grid : current->cells)
-    {
-        removeHandleAt(grid, handle);
-    }
-    for (const GridPos &grid : target_cells)
-    {
-        addHandleAt(grid, handle);
-    }
-    current->cells = std::move(target_cells);
+    record.center = target;
+    record.radius_mm = profile.radius_mm;
+    record.cells.swap(move_cells_);
     return NavResult<bool>::success(true);
 }
 
@@ -206,22 +188,18 @@ NavResult<bool> DynamicOccupancy::release(NavigationAgentHandle handle)
                                         "invalid NavigationAgentHandle");
     }
 
-    AgentFootprint *current = findFootprint(handle);
-    if (current == nullptr)
+    const auto current = footprints_.find(handle.value);
+    if (current == footprints_.end())
     {
         return NavResult<bool>::success(true);
     }
 
-    for (const GridPos &grid : current->cells)
+    for (const GridPos &grid : current->second.cells)
     {
         removeHandleAt(grid, handle);
     }
     // 先按已记录的旧范围清理各格，再删除实体记录，避免丢了范围后留下幽灵占位。
-    // remove_if 找出要删除的记录，erase 才改变容器长度。
-    footprints_.erase(std::remove_if(footprints_.begin(), footprints_.end(),
-                                     [&](const AgentFootprint &footprint)
-                                     { return footprint.handle == handle; }),
-                      footprints_.end());
+    footprints_.erase(current);
     return NavResult<bool>::success(true);
 }
 

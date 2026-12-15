@@ -40,6 +40,10 @@
 ---@field radius_mm integer XZ 盒半宽，非负 uint32 毫米。
 ---@field half_height_mm integer Y 盒半高，非负 uint32 毫米。
 
+---@class FlyWowNavigationGroundLimits
+---@field expanded? integer 单次地面搜索出堆次数，含目标。范围 1..65535，默认 65535。
+---@field nodes? integer 单次地面搜索登记的不同格数，含起点。范围 1..65535，默认 65535。
+
 ---@class FlyWowNavigationAirLimits
 ---@field expanded? integer 展开上限，默认及最大 4096。
 ---@field nodes? integer touched/open 上限，默认及最大 8192。
@@ -129,7 +133,7 @@
 ---@field load_navigation_profiles fun(profiles:FlyWowNavigationProfile[]):FlyWowNavigationResult<boolean> 校验并原子替换导航配置；存在未关闭/未回收的 Context 时返回 PROFILES_IN_USE。
 ---@field load_map fun(path:string,airnav_path?:string):FlyWowNavigationResult<FlyWowNavigationIdentity> 加载并按 map_id 替换当前地图；执行文件 I/O；已有 Context 保留旧地图。
 ---@field query_cell fun(map_id:integer,map_version:integer,position:FlyWowNavigationPosition):FlyWowNavigationResult<FlyWowNavigationCell> 只读同步查询；Registry 查找短锁。
----@field new_context fun(map_id:integer,air_limits?:FlyWowNavigationAirLimits):FlyWowNavigationResult<FlyWowNavigationContext> 固定当前地图并分配私有 scratch/occupancy；不缓存 Profile，返回调用方独占 userdata.
+---@field new_context fun(map_id:integer,air_limits?:FlyWowNavigationAirLimits,ground_limits?:FlyWowNavigationGroundLimits):FlyWowNavigationResult<FlyWowNavigationContext> 固定地图，按需分配私有搜索空间和占位。地面超限返回 SEARCH_BUDGET_EXCEEDED，不交付 partial。
 
 --- Lua 对外入口：把稳定的 FlyWow Navigation 合同转交给 Native 实现。
 ---

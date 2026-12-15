@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -59,11 +60,17 @@ std::shared_ptr<const GridMap> MakeSynthetic(std::uint32_t width, std::uint32_t 
 // 从 map 中确定性抽取一个可走 Cell Center；外围可走 Cell 保证至少存在候选点。
 WorldPosition RandomWalkable(const GridMap &map, std::uint32_t &seed)
 {
+    // 直接对 256、512 取模只使用 LCG 的低位，连续抽取 X/Z 会让请求反复命中少量格。
+    // 用 64 位乘积的高 32 位将整个样本缩放到 [0, size)，仍保持固定种子可复现。
+    const auto coordinate = [&](std::uint32_t size)
+    {
+        return static_cast<std::int32_t>((std::uint64_t(Next(seed)) * size) >> 32);
+    };
     for (;;)
     {
         const GridPos grid{
-            static_cast<std::int32_t>(Next(seed) % map.metadata().width),
-            static_cast<std::int32_t>(Next(seed) % map.metadata().height),
+            coordinate(map.metadata().width),
+            coordinate(map.metadata().height),
         };
         const NavCell *cell = map.tryCell(grid);
         if (cell != nullptr && cell->isWalkable())
@@ -104,6 +111,7 @@ void RunCase(std::uint32_t width, std::uint32_t height)
     std::uint64_t path_points_sum = 0;
     int           success         = 0;
     int           no_path         = 0;
+    int           exhausted       = 0;
 
     const auto all_begin = std::chrono::steady_clock::now();
 
@@ -126,6 +134,14 @@ void RunCase(std::uint32_t width, std::uint32_t height)
         {
             ++no_path;
         }
+        else if (result.error == NavError::kSearchBudgetExceeded)
+        {
+            ++exhausted;
+        }
+        else
+        {
+            throw std::runtime_error(navErrorName(result.error));
+        }
     }
     const auto all_end = std::chrono::steady_clock::now();
 
@@ -133,16 +149,7 @@ void RunCase(std::uint32_t width, std::uint32_t height)
     // 因此不能直接用单次延迟的平均值倒数替代这里的 QPS。
     const double seconds = std::chrono::duration<double>(all_end - all_begin).count();
 
-    const std::size_t cells = map->cellCount();
-
-    // 仅估算 Context 固定数组下界；不包含 vector capacity 余量、footprint、
-    // GridMap、Path、allocator metadata，因此不能当作进程实测内存。
-    const std::size_t node_scratch_bytes = cells * sizeof(NavigationContext::NodeScratch);
-    const std::size_t heap_bytes         = cells * sizeof(std::int32_t);
-    const std::size_t occupancy_index_bytes_est =
-        cells * sizeof(std::vector<NavigationAgentHandle>);
-    const std::size_t context_payload_bytes_est =
-        node_scratch_bytes + heap_bytes + occupancy_index_bytes_est;
+    // 本组仅做静态寻路，按实际容量统计地面搜索数组，不含地图、动态实体和分配器。
     // 只累计成功 Path 点数组的按元素下界，不含 vector capacity 余量。
     const std::uint64_t path_points_bytes_est = path_points_sum * sizeof(WorldPosition);
 
@@ -156,11 +163,52 @@ void RunCase(std::uint32_t width, std::uint32_t height)
               << " air_context_bytes=" << context.airMemoryBytes()
               << " qps=" << (kQueries / seconds)
               << " avg_visited=" << (visited_sum / static_cast<double>(kQueries))
-              << " node_scratch_bytes=" << node_scratch_bytes << " heap_bytes=" << heap_bytes
-              << " occupancy_index_bytes_est=" << occupancy_index_bytes_est
-              << " context_payload_bytes_est=" << context_payload_bytes_est
+              << " search_budget_exceeded=" << exhausted
+              << " ground_scratch_bytes=" << context.groundScratchBytes()
               << " path_points=" << path_points_sum
               << " path_points_bytes_est=" << path_points_bytes_est << "\n";
+}
+
+// 固定平地与起点，对比体型、目标距离及搜索预算。计时只包含一次范围查询。
+// 每组请求相同，先预热再计时，分别报告成功和超限，防止误把提前失败当成加速。
+void runRangeCase(const std::shared_ptr<const GridMap> &map, const GroundLimits &limits,
+                  std::int32_t radius_mm, std::int32_t distance_cells)
+{
+    auto context = NavigationContext::create(map, {}, limits);
+    if (!context.ok())
+        throw std::runtime_error(context.detail);
+
+    auto profile = makeDefaultNavigationProfile(1);
+    profile.radius_mm = radius_mm;
+    const NavigationAgent agent{{42}, &profile};
+    const WorldPosition start{128250, 0, 128250};
+    const WorldPosition target{start.x_mm + distance_cells * map->metadata().cell_size_mm,
+                               start.y_mm, start.z_mm};
+    constexpr int queries = 200;
+    int exhausted = 0;
+    std::vector<double> samples;
+    samples.reserve(queries);
+    for (int i = 0; i <= queries; ++i)
+    {
+        const auto begin = std::chrono::steady_clock::now();
+        const auto result = GridPathfinder::findPathToRange(*context.value, agent, start, target,
+                                                            500, {});
+        const auto elapsed = std::chrono::steady_clock::now() - begin;
+        if (!result.ok() && result.error != NavError::kSearchBudgetExceeded)
+            throw std::runtime_error(navErrorName(result.error));
+        if (i == 0)
+            continue;
+        if (!result.ok())
+            ++exhausted;
+        samples.push_back(std::chrono::duration<double, std::micro>(elapsed).count());
+    }
+
+    std::cout << "RANGE_BENCH grid=512x512 cell_mm=500 range_mm=500 threads=1 queries=" << queries
+              << " radius_mm=" << radius_mm << " distance_cells=" << distance_cells
+              << " expanded_limit=" << limits.expanded << " node_limit=" << limits.nodes
+              << " success=" << queries - exhausted << " search_budget_exceeded=" << exhausted
+              << " p50_us=" << Percentile(samples, 0.50)
+              << " p95_us=" << Percentile(samples, 0.95) << "\n";
 }
 
 } // namespace
@@ -168,6 +216,15 @@ void RunCase(std::uint32_t width, std::uint32_t height)
 // 依次运行三种地图尺寸；成功返回 0，不把结果解释成产品 SLA。
 int main()
 {
+    const auto open = MakeSynthetic(512, 512, 0, 1);
+    for (const auto limits : {GroundLimits{}, GroundLimits{4096, 8192}})
+    {
+        for (const auto radius : {200, 1000})
+        {
+            for (const auto distance : {10, 40, 180})
+                runRangeCase(open, limits, radius, distance);
+        }
+    }
     RunCase(80, 60);
     RunCase(256, 256);
     RunCase(512, 512);

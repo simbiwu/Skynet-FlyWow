@@ -112,14 +112,8 @@ GridPos gridFromIndex(const GridMap &map, std::int32_t node_index)
 // 可以把它理解为“假设前方都是普通地面、没有墙，还至少要走多远”。
 // 墙和泥地只会让真实路线更贵，所以该估计不会诱导搜索提前接受更差的路线。
 // 已允许的 Area 成本必须 >=1000；这个前提由 validateNavigationProfile 保证。
-std::uint64_t heuristic(const GridPos &a, const GridPos &b)
+std::uint64_t octileCost(std::uint32_t dx, std::uint32_t dz)
 {
-    // 先提升到 int64 再相减，避免极端 GridPos 的 int32 减法溢出。
-    const std::uint32_t dx =
-        static_cast<std::uint32_t>(std::llabs(static_cast<long long>(a.x) - b.x));
-    const std::uint32_t dz =
-        static_cast<std::uint32_t>(std::llabs(static_cast<long long>(a.z) - b.z));
-
     // 一次对角移动同时消耗 X/Z 各 1 格，所以最多能斜走较小的轴向差值。
     // 例如 a=(0,0)、b=(4,3)：dx=4、dz=3，diagonal=min(4,3)=3。
     const std::uint32_t diagonal = std::min(dx, dz);
@@ -183,17 +177,16 @@ bool canOccupy(const GridMap &map, const NavigationProfile &profile, const GridP
     {
         return false;
     }
-    if (!occupancy.forEachFootprintCell(profile, grid,
-                                        [&](const GridPos &footprint_cell)
-                                        {
-                                            if (policy.context->allowsDynamicEntry(footprint_cell))
-                                            {
-                                                return true;
-                                            }
-                                            return occupancy.forEachOccupant(
-                                                footprint_cell, [&](NavigationAgentHandle occupant)
-                                                { return occupant == policy.agent->handle; });
-                                        }))
+    const auto can_enter = [&](const GridPos &cell)
+    {
+        return policy.context->allowsDynamicEntry(cell) ||
+               !occupancy.isBlocked(cell, policy.agent->handle);
+    };
+    // 默认允许重叠时每格判断都为真，只检查覆盖边界，不能跳过下方的业务回调。
+    const bool allowed = policy.context->hasBlockedEntryCells()
+                             ? occupancy.forEachFootprintCell(profile, grid, can_enter)
+                             : occupancy.footprintFits(profile, grid);
+    if (!allowed)
     {
         return false;
     }
@@ -271,11 +264,10 @@ bool canTraverse(const GridMap &map, const NavigationProfile &profile, const Gri
 // 例如普通地面直走一格为 1000，成本 3000 的泥地直走一格为 3000。
 // 因此绕行两步普通地面可能比直穿一步泥地更便宜；A* 优化的是此成本，
 // 并不保证路点最少或世界毫米距离最短。这里收取目标格费用，不重复收取来源格。
-std::uint32_t moveCost(const GridMap &map, const NavigationProfile &profile, const GridPos &next,
+std::uint32_t moveCost(const NavigationProfile &profile, const NavCell &cell,
                        std::uint32_t base_cost)
 {
-    const NavCell      *cell      = map.tryCell(next);
-    const std::uint32_t area_cost = profile.area_cost_permille[cell->area_type];
+    const std::uint32_t area_cost = profile.area_cost_permille[cell.area_type];
     const std::uint64_t scaled    = static_cast<std::uint64_t>(base_cost) * area_cost / 1000;
     return scaled > std::numeric_limits<std::uint32_t>::max()
                ? std::numeric_limits<std::uint32_t>::max()
@@ -353,23 +345,22 @@ SegmentCheck validateGridSegment(const GridMap &map, const NavigationProfile &pr
         {
             return SegmentCheck{};
         }
-        cost += moveCost(map, profile, next, base);
+        cost += moveCost(profile, *map.tryCell(next), base);
         from = next;
     }
     return SegmentCheck{true, cost};
 }
 // 在已经由 A* 验证的原始 Grid 路径上尝试有限窗口的等价捷径。
 // map/profile/policy/occupancy：与本次 A* 相同的只读地图、体型及动态事实；均只借用。
-// raw：按起点到终点排列的相邻 Cell；返回新 vector，由调用者拥有。
+// raw：按起点到终点排列的相邻 Cell；在原数组前部写入保留的路点。
 // 只有直达边合法且代价不超过原子路径才删除中间点；失败保留原段。
 // 每个锚点最多检查 32 个后续点，不执行 I/O、加锁或 yield。
-std::vector<GridPos> smoothGridPath(const GridMap &map, const NavigationProfile &profile,
-                                    const QueryPolicy &policy, const DynamicOccupancy &occupancy,
-                                    const std::vector<GridPos> &raw)
+void smoothGridPath(const GridMap &map, const NavigationProfile &profile, const QueryPolicy &policy,
+                    const DynamicOccupancy &occupancy, std::vector<GridPos> &raw)
 {
     if (raw.size() <= 2)
     {
-        return raw;
+        return;
     }
 
     // 平滑是删除不必要的转折点，并不移动原路点，也不生成圆弧或转弯动画。
@@ -377,9 +368,8 @@ std::vector<GridPos> smoothGridPath(const GridMap &map, const NavigationProfile 
     // 若 B 是绕墙必需的拐角，则直达验证失败，B 会保留。
     // 限制观察窗口，避免长路径对每一对远端路点都作重复通道检查。
     constexpr std::size_t kMaxShortcutLookahead = 32;
-    std::vector<GridPos>  out;
-    out.reserve(raw.size());
-    out.push_back(raw.front());
+    // 写入位置最多到达 best，不会覆盖下一轮要读取的锚点和后续原始边。
+    std::size_t write = 1;
     std::size_t anchor = 0;
     while (anchor + 1 < raw.size())
     {
@@ -394,7 +384,12 @@ std::vector<GridPos> smoothGridPath(const GridMap &map, const NavigationProfile 
             const GridPos prev     = raw[candidate - 1];
             const GridPos next     = raw[candidate];
             const bool    diagonal = prev.x != next.x && prev.z != next.z;
-            original_cost += moveCost(map, profile, next, diagonal ? kDiagonalCost : kStraightCost);
+            original_cost +=
+                moveCost(profile, *map.tryCell(next), diagonal ? kDiagonalCost : kStraightCost);
+            if (candidate == anchor + 1)
+            {
+                continue; // 相邻边已经过 A* 验证，只计成本。
+            }
             const SegmentCheck direct =
                 validateGridSegment(map, profile, policy, occupancy, raw[anchor], next);
             // “看得到终点”还不够：直线可能穿过高成本泥地，而原路绕走普通地面。
@@ -408,17 +403,18 @@ std::vector<GridPos> smoothGridPath(const GridMap &map, const NavigationProfile 
             }
         }
         // 保留选出的落点，中间被跳过的点不进入结果；从新锚点重复上述步骤。
-        out.push_back(raw[best]);
+        raw[write++] = raw[best];
         anchor = best;
     }
-    return out;
+    raw.resize(write);
 }
 
 // 同一搜索主循环的终点条件：精确 Cell 或 target 周围指定的可站立范围。
 struct GoalPolicy
 {
-    bool          exact = true;     // true=exact_grid；false=target_world 的范围条件。
-    GridPos       exact_grid{};     // 精确目标 Grid Cell；仅 exact=true 时读取。
+    bool          exact = true;     // true=target_grid；false=target_world 的范围条件。
+    GridPos       target_grid{};    // 目标所在格，也是搜索估计方框的中心。
+    std::uint32_t extent_cells = 0; // 方框的轴向半宽，精确目标为 0。
     WorldPosition target_world{};   // 目标世界毫米坐标；仅 exact=false 时读取。
     std::uint32_t min_range_mm = 0; // 单位目标：双方导航半径之和，候选不能位于其内部。
     std::uint32_t range_mm     = 0; // 普通范围查询：目标中心到候选 Cell Center 的 XZ 距离上限。
@@ -481,33 +477,38 @@ bool isGoal(const GridMap &map, const GridPos &current, const GoalPolicy &goal)
 {
     if (goal.exact)
     {
-        return current.x == goal.exact_grid.x && current.z == goal.exact_grid.z;
+        return current.x == goal.target_grid.x && current.z == goal.target_grid.z;
     }
     const auto world = map.gridToWorldCenter(current);
     return world.ok() && outsideUnit(world.value, goal) &&
            worldWithinRange(world.value, goal.target_world, goal.range_mm);
 }
 
-// 精确目标用可采纳 Octile；区域目标先用 h=0 的 Dijkstra 保证不高估。
-// 范围目标不是“到目标中心”：目标中心可被占用，停在符合距离条件的可站立格即可。
-// 若仍估计走到中心的成本，可能把已经接近范围边界的候选估得过贵。
-// 这里保守地不给剩余路程加分，只按已经走过的成本排序（Dijkstra）；
-// 搜索可能多看一些格子，但最先出堆的合法范围终点拥有最低搜索成本。
-// current/goal 只读，不修改搜索状态；返回非负整数成本下界。
+// 到方框的最低成本是到真实终点的下界。分别扣掉两轴的半宽，框内为零，
+// 框外按最近的框内格计算 Octile。忽略障碍、体型内圈和圆外四角只会放宽可选终点。
+// 相邻格的估计差不超过这一步的基础成本，因此 h 一致，已出堆节点无需重开。
+// 实际到达仍由 isGoal 按世界毫米判定，不能用 h == 0 代替。
 std::uint64_t goalHeuristic(const GridPos &current, const GoalPolicy &goal)
 {
-    return goal.exact ? heuristic(current, goal.exact_grid) : 0;
+    // 两个格号分量都在 [0, INT32_MAX]，相减及取绝对值不会溢出。
+    const auto dx = static_cast<std::uint32_t>(std::abs(current.x - goal.target_grid.x));
+    const auto dz = static_cast<std::uint32_t>(std::abs(current.z - goal.target_grid.z));
+    const auto extent = goal.extent_cells;
+    if (extent == 0)
+        return octileCost(dx, dz);
+
+    return octileCost(dx > extent ? dx - extent : 0, dz > extent ? dz - extent : 0);
 }
 
-// heap 中两个 node 谁优先：f=g+h 更小优先；f 相同则 h 小，再 node_index 小。
-// 最后的 node_index tie-break 保证相同输入下顺序稳定。
+// heap 中两个 node 谁优先：f=g+h 更小优先；f 相同则 h 小，再地图格号小。
+// 最后按地图格号排序，不能用依赖发现顺序的查询下标。
 bool heapLess(NavigationContext &context, const GridMap &map, std::int32_t lhs, std::int32_t rhs,
               const GoalPolicy &goal)
 {
-    auto               &left  = context.touchNode(lhs);
-    auto               &right = context.touchNode(rhs);
-    const std::uint64_t lh    = goalHeuristic(gridFromIndex(map, lhs), goal);
-    const std::uint64_t rh    = goalHeuristic(gridFromIndex(map, rhs), goal);
+    auto               &left  = context.queryNode(lhs);
+    auto               &right = context.queryNode(rhs);
+    const std::uint64_t lh    = goalHeuristic(gridFromIndex(map, left.cell), goal);
+    const std::uint64_t rh    = goalHeuristic(gridFromIndex(map, right.cell), goal);
     // g 是目前已知“走到这里”的成本，h 是“从这里还至少要走”的估计。
     // 合在一起决定先探索谁，而不是单纯挑离终点最近的格子。
     // 例如左节点 g=2000,h=3000，右节点 g=4500,h=1000，优先左节点：
@@ -518,7 +519,7 @@ bool heapLess(NavigationContext &context, const GridMap &map, std::int32_t lhs, 
         return lf < rf;
     if (lh != rh)
         return lh < rh;
-    return lhs < rhs;
+    return left.cell < right.cell;
 }
 
 // 交换 heap 两个 slot，同时维护对应 NodeScratch.heap_index。
@@ -528,8 +529,8 @@ void heapSwap(NavigationContext &context, std::size_t a, std::size_t b)
     // heap 保存的是节点编号，node.heap_index 反过来记录节点在哪个堆槽位。
     // 两边必须一起更新；否则更便宜路线到来时，会调整错误节点的位置。
     std::swap(heap[a], heap[b]);
-    context.touchNode(heap[a]).heap_index = static_cast<std::int32_t>(a);
-    context.touchNode(heap[b]).heap_index = static_cast<std::int32_t>(b);
+    context.queryNode(heap[a]).heap_index = static_cast<std::int32_t>(a);
+    context.queryNode(heap[b]).heap_index = static_cast<std::int32_t>(b);
 }
 
 // 插入新候选或降低已有候选的 g 后，让它向堆顶移动到正确优先级位置。
@@ -587,7 +588,7 @@ void heapPush(NavigationContext &context, const GridMap &map, std::int32_t node_
     auto             &heap = context.heapStorage();
     const std::size_t slot = heap.size();
     heap.push_back(node_index);
-    context.touchNode(node_index).heap_index = static_cast<std::int32_t>(slot);
+    context.queryNode(node_index).heap_index = static_cast<std::int32_t>(slot);
     siftUp(context, map, slot, goal);
 }
 
@@ -599,12 +600,12 @@ std::int32_t heapPop(NavigationContext &context, const GridMap &map, const GoalP
     const std::int32_t result   = heap[0];
     const std::int32_t last = heap.back();
     heap.pop_back();
-    context.touchNode(result).heap_index = -1;
+    context.queryNode(result).heap_index = -1;
     if (!heap.empty())
     {
         // 将最后一个有效节点补到根部，再下沉修复优先级。
         heap[0] = last;
-        context.touchNode(heap[0]).heap_index = 0;
+        context.queryNode(heap[0]).heap_index = 0;
         siftDown(context, map, 0, goal);
     }
     return result;
@@ -622,10 +623,10 @@ std::uint64_t segmentLengthMm(const WorldPosition &a, const WorldPosition &b)
 
 // 函数职责：沿 goal 的 parent 链生成 WorldPosition Path，并用业务起点及可选精确终点替换格子中心坐标。
 // context：当前查询的 NavigationContext；借用 NodeScratch，不转移所有权。
-// map：当前 immutable GridMap；借用，负责 node_index -> GridPos -> WorldPosition。
+// map：当前 immutable GridMap；借用，负责地图格号 -> GridPos -> WorldPosition。
 // profile/policy/occupancy：与产生 parent 链的查询使用同一份规则和动态事实；只读借用。
 // 平滑时只在原成本内替换合法 Segment；查询同步执行，期间不 yield 或修改 Occupancy。
-// goal_index：已经到达的目标 node_index；必须属于当前 map。
+// goal_index：当前查询的目标节点下标；沿前驱读取格号。
 // start_world：业务传入的真实起点；只读取 X/Z，Y 仍由地图 Cell 高度提供。
 // exact_end_world：可选的业务终点；非空时只覆盖最后点的 X/Z，nullptr 时保留 goal Cell Center。
 // partial：仅搜索耗尽后交付的有进展路径为 true；构造时确定状态，避免重建点数组。
@@ -653,8 +654,8 @@ NavResult<Path> buildPath(NavigationContext &context, const GridMap &map,
             return NavResult<Path>::failure(NavError::kPathTooLong,
                                             "path point count exceeds safety limit");
         }
-        raw.push_back(gridFromIndex(map, current));
-        const auto &node = context.touchNode(current);
+        const auto &node = context.queryNode(current);
+        raw.push_back(gridFromIndex(map, node.cell));
         current          = node.parent_index;
     }
 
@@ -662,12 +663,12 @@ NavResult<Path> buildPath(NavigationContext &context, const GridMap &map,
     std::reverse(raw.begin(), raw.end());
 
     // 已验证的相邻格链交给平滑，再转换为最终世界点。
-    const std::vector<GridPos> smoothed = smoothGridPath(map, profile, policy, occupancy, raw);
+    smoothGridPath(map, profile, policy, occupancy, raw);
 
     // 这里只分配最终 Path 的点；A* 搜索阶段没有为每个 Node 分配对象。
     std::vector<WorldPosition> points;
-    points.reserve(smoothed.size() + 2);
-    for (const GridPos &grid : smoothed)
+    points.reserve(raw.size() + 2);
+    for (const GridPos &grid : raw)
     {
         // node_index 只在 Native 内部使用；输出前转换成地图定义的世界毫米坐标。
         const auto world = map.gridToWorldCenter(grid);
@@ -680,14 +681,11 @@ NavResult<Path> buildPath(NavigationContext &context, const GridMap &map,
 
     const WorldPosition start_cell_center = points.front();
     const WorldPosition end_cell_center   = points.back();
-    if (!points.empty())
-    {
-        // 起点 Cell 的 Y 仍来自 GridMap，只有 X/Z 恢复为业务输入位置。
-        points.front().x_mm = start_world.x_mm;
-        points.front().z_mm = start_world.z_mm;
-    }
+    // 回溯至少包含起点。保留地图高度，仅还原精确 X/Z。
+    points.front().x_mm = start_world.x_mm;
+    points.front().z_mm = start_world.z_mm;
 
-    if (exact_end_world != nullptr && !points.empty())
+    if (exact_end_world != nullptr)
     {
         if (points.size() == 1 && (points.front().x_mm != exact_end_world->x_mm ||
                                    points.front().z_mm != exact_end_world->z_mm))
@@ -796,7 +794,8 @@ NavResult<bool> validatePathImpl(NavigationContext &context, const NavigationPro
 // policy：静态查询不读取动态事实；Battle 查询通过 callback 解释 Context 的 DynamicOccupancy。
 // range_goal/range_mm：精确点用 false/0；区域目标用 true 和非负 XZ 范围毫米。
 // 返回值：成功返回按行进顺序排列的世界坐标 Path；失败返回明确 NavError。
-// 分配与状态：重置当前 Context 查询状态并为最终 Path 分配结果内存；不执行 I/O、加锁或 yield；最坏时间 O(V log V)，scratch 空间 O(V)。
+// 首次查询按节点上限准备缓冲区。索引冲突时沿同桶链查找，堆操作为 O(log V)。
+// 预算只限制节点登记和出堆，不限制业务回调、动态占位检查或平滑耗时。
 static NavResult<Path> findPathImpl(NavigationContext &context, const NavigationProfile &profile,
                                     const WorldPosition &start, const WorldPosition &end,
                                     const QueryPolicy &policy, bool range_goal,
@@ -818,10 +817,17 @@ static NavResult<Path> findPathImpl(NavigationContext &context, const Navigation
 
     GoalPolicy goal;
     goal.exact        = !range_goal;
-    goal.exact_grid   = end_grid.value;
+    goal.target_grid  = end_grid.value;
     goal.target_world = end;
     goal.range_mm     = range_mm;
     goal.min_range_mm = min_range_mm;
+    if (range_goal)
+    {
+        // 目标可偏离所在格中心至多半格。合法终点的格心在每个轴上至多相隔
+        // range_mm + 半格，且格心差必为整格倍数。先提升到 64 位再相加。
+        const std::uint64_t cell = map.metadata().cell_size_mm;
+        goal.extent_cells = static_cast<std::uint32_t>((range_mm + cell / 2) / cell);
+    }
     // 起点和终点必须先满足单格站立条件；边坡度和切角规则留给邻居扩展阶段。
     if (!canOccupy(map, profile, start_grid.value, start_grid.value, policy, context.occupancy()))
     {
@@ -840,10 +846,9 @@ static NavResult<Path> findPathImpl(NavigationContext &context, const Navigation
     // 起点没有前驱，已走成本为 0；先把它加入 OPEN，随后由统一主循环处理。
     // beginQuery 递增 generation 并清空本次 Heap 的逻辑范围；不会逐个 memset 整张地图。
     context.beginQuery();
-    const std::int32_t start_index = nodeIndex(map, start_grid.value);
-    auto              &start_node  = context.touchNode(start_index);
-    start_node.g_cost              = 0;
-    start_node.parent_index        = -1;
+    // 起点是第一个登记的节点，合法预算至少容纳一个节点。
+    const auto start_index = context.addQueryNode(nodeIndex(map, start_grid.value), 0, -1);
+    std::uint32_t expanded = 0;
     heapPush(context, map, start_index, goal);
 
     std::int32_t  closest_index = -1;
@@ -851,13 +856,18 @@ static NavResult<Path> findPathImpl(NavigationContext &context, const Navigation
     std::uint64_t closest_cost = 0;
     while (!context.heapStorage().empty())
     {
+        // 只有 OPEN 耗尽才可判定无路或交付 partial。预算不足时搜索结论仍未知。
+        if (expanded == context.groundLimits().expanded)
+        {
+            return NavResult<Path>::failure(NavError::kSearchBudgetExceeded,
+                                            "ground expansion budget exhausted");
+        }
+        ++expanded;
         // heapPop 取出当前 f 最小的候选；节点改善时用 decrease-key 原地调整，不会留下重复旧条目。
         const std::int32_t current_index = heapPop(context, map, goal);
-        auto              &current_node  = context.touchNode(current_index);
-        // 精确目标的估计在每条合法边上都不会比真实成本下降得更快；
-        // 范围目标的估计恒为 0。配合固定地图/策略与非负成本，出堆时该节点
-        // 的最低到达成本已确定，因此 CLOSED 不必重新加入 OPEN。
-        const GridPos current_grid       = gridFromIndex(map, current_index);
+        auto              &current_node  = context.queryNode(current_index);
+        // 精确点和范围搜索都使用一致启发式，出堆时当前格的最低到达成本已确定。
+        const GridPos current_grid       = gridFromIndex(map, current_node.cell);
         if (allow_partial)
         {
             const auto world = map.gridToWorldCenter(current_grid);
@@ -867,7 +877,8 @@ static NavResult<Path> findPathImpl(NavigationContext &context, const Navigation
                 if (closest_index < 0 || distance < closest_distance ||
                     (distance == closest_distance &&
                      (current_node.g_cost < closest_cost ||
-                      (current_node.g_cost == closest_cost && current_index < closest_index))))
+                      (current_node.g_cost == closest_cost &&
+                       current_node.cell < context.queryNode(closest_index).cell))))
                 {
                     closest_index    = current_index;
                     closest_distance = distance;
@@ -912,42 +923,43 @@ static NavResult<Path> findPathImpl(NavigationContext &context, const Navigation
                 current_grid.x + direction.dx,
                 current_grid.z + direction.dz,
             };
+            const auto *next_cell = map.tryCell(next);
+            if (next_cell == nullptr)
+            {
+                continue;
+            }
+            // 先排除已关闭或无法改善成本的邻居，避免无效的整圈占位和斜角检查。
+            const auto cell = nodeIndex(map, next);
+            const auto known = context.findQueryNode(cell);
+            const auto candidate =
+                current_node.g_cost + moveCost(profile, *next_cell, direction.base_cost);
+            if (known >= 0)
+            {
+                const auto &node = context.queryNode(known);
+                if (node.heap_index < 0 || candidate >= node.g_cost)
+                    continue;
+            }
             if (!canTraverse(map, profile, current_grid, next, direction.dx, direction.dz, policy,
                              context.occupancy()))
             {
                 continue;
             }
 
-            // node_index 是当前 map 内稳定的一维索引；NodeScratch 由 Context 独占。
-            const std::int32_t next_index = nodeIndex(map, next);
-            auto              &next_node  = context.touchNode(next_index);
-            // 有有效成本但已不在堆中，说明最低到达成本已经确定。
-            if (next_node.heap_index < 0 &&
-                next_node.g_cost != std::numeric_limits<std::uint64_t>::max())
+            if (known < 0)
             {
-                continue;
-            }
-
-            // 尝试“经 current 到 next”能否改善已有路线，这一步常称为松弛。
-            // 例如 next 原来花 6000 才能到，这次 current 花 3000、再走一步花 1000，
-            // 新方案为 4000，应换前驱；若新方案是 7000，则保持原来那条路线。
-            // candidate 是经当前节点到 next 的真实 g-cost；Area Cost 已在 moveCost 中加入。
-            const std::uint32_t step      = moveCost(map, profile, next, direction.base_cost);
-            const std::uint64_t candidate = current_node.g_cost + step;
-            if (candidate >= next_node.g_cost)
-            {
-                continue;
-            }
-
-            // 只有发现新节点或找到更低 g-cost 时才改 parent；否则保留已有最优候选。
-            next_node.g_cost       = candidate;
-            next_node.parent_index = current_index;
-            if (next_node.heap_index < 0)
-            {
-                heapPush(context, map, next_index, goal);
+                const auto index = context.addQueryNode(cell, candidate, current_index);
+                if (index < 0)
+                {
+                    return NavResult<Path>::failure(NavError::kSearchBudgetExceeded,
+                                                    "ground node budget exhausted");
+                }
+                heapPush(context, map, index, goal);
             }
             else
             {
+                auto &next_node = context.queryNode(known);
+                next_node.g_cost = candidate;
+                next_node.parent_index = current_index;
                 // 已在 OPEN 的节点不重复入堆；只降低成本并上浮，称为 decrease-key。
                 // 地图位置没有变化，h 也不变，因此优先级只会变好，不需要下沉。
                 // heap_index 让我们直接找到它，无需扫描 OPEN。
@@ -1261,12 +1273,18 @@ GridPathfinder::advancePath(NavigationContext &context, const NavigationAgent &a
     // 把本 Tick 的距离预算分成小步；每步按已归格的位置复验并提交。
     std::uint64_t budget   = distance_mm;
     std::uint64_t substeps = 0;
+    // 仅在本次推进内复用段长和上一成功落点，跨调用仍按传入位置重新校验。
+    std::uint64_t length = 0;
+    GridPos from_grid{};
     while (budget > 0 && cursor.next_point_index < path.count())
     {
         // cursor 指向下一个路点；前一个点是当前线段的固定起点。
         const WorldPosition &origin = path.worldPoint(cursor.next_point_index - 1);
         const WorldPosition &goal   = path.worldPoint(cursor.next_point_index);
-        const std::uint64_t  length = segmentLengthMm(origin, goal);
+        if (length == 0)
+        {
+            length = segmentLengthMm(origin, goal);
+        }
         if (length == 0)
         {
             ++cursor.next_point_index;
@@ -1336,14 +1354,18 @@ GridPathfinder::advancePath(NavigationContext &context, const NavigationAgent &a
                 return NavResult<PathAdvanceResult>::failure(checked_world.error,
                                                              checked_world.detail);
             }
-            const auto from_grid = context.map()->worldToGrid(output.position);
-            if (!from_grid.ok())
+            if (!output.moved)
             {
-                output.status = PathAdvanceStatus::kBlocked;
-                return NavResult<PathAdvanceResult>::success(output);
+                const auto initial = context.map()->worldToGrid(output.position);
+                if (!initial.ok())
+                {
+                    output.status = PathAdvanceStatus::kBlocked;
+                    return NavResult<PathAdvanceResult>::success(output);
+                }
+                from_grid = initial.value;
             }
             const auto moved =
-                detail::commitGridMove(context, agent, from_grid.value, checked_grid.value, policy);
+                detail::commitGridMove(context, agent, from_grid, checked_grid.value, policy);
             if (!moved.ok())
             {
                 if (moved.error == NavError::kMoveBlocked ||
@@ -1364,6 +1386,7 @@ GridPathfinder::advancePath(NavigationContext &context, const NavigationAgent &a
             }
 
             // 目标 footprint 已提交；权威 Y 使用提交前验证的目标 Cell 地表高度。
+            from_grid = checked_grid.value;
             output.position      = checked_world.value;
             output.position.x_mm = candidate.x_mm;
             output.position.z_mm = candidate.z_mm;
@@ -1379,6 +1402,7 @@ GridPathfinder::advancePath(NavigationContext &context, const NavigationAgent &a
         output.consumed_mm += static_cast<std::uint32_t>(step);
         if (progress == length)
         {
+            length = 0;
             ++cursor.next_point_index;
             cursor.segment_progress_mm = 0;
         }

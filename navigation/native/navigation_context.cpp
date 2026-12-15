@@ -1,7 +1,7 @@
 // 职责：实现 Battle-local 规则、动态占位、scratch 分配与 generation 生命周期。
 // 边界：Server Runtime Battle-local Mutable State；不访问 Skynet/Lua，不执行 I/O。
 // 输入/输出：immutable GridMap -> Battle-local 规则/occupancy 与可复用 A* scratch。
-// 内存：构造时按 cellCount 分配 nodes + heap；每次查询不做 per-node allocation。
+// 内存：首次搜索按地面节点预算准备节点、桶和堆；每次查询不做 per-node allocation。
 // 不负责：不计算邻居、不判断 Agent、不生成 Path，也不拥有跨 Battle 的动态状态。
 #include "navigation_context.h"
 #include "navigation_profile_registry.h"
@@ -17,7 +17,7 @@ namespace
 {
 
 // 在构造成员 occupancy_ 之前验证 map，避免空 shared_ptr 被解引用。
-const GridMap &RequireMap(const std::shared_ptr<const GridMap> &map)
+const GridMap &requireMap(const std::shared_ptr<const GridMap> &map)
 {
     if (!map)
     {
@@ -43,32 +43,30 @@ bool validAirLimits(const AirLimits &limits)
 } // namespace
 
 // 为一张非空地图创建 Battle-local Context。
-// map 的共享所有权移入本对象；构造时按 cellCount 分配 scratch 和占位索引。
+// map 的共享所有权移入本对象；空会话不分配地面搜索数组。
 // map 为空或 Cell 数无法用 int32 node_index 表示时抛出 invalid_argument。
 NavigationContext::NavigationContext(std::shared_ptr<const GridMap> map)
-    : NavigationContext(std::move(map), AirLimits{})
+    : NavigationContext(std::move(map), AirLimits{}, GroundLimits{})
 {
 }
 
-NavigationContext::NavigationContext(std::shared_ptr<const GridMap> map, const AirLimits &limits)
-    : air_limits_(limits), map_(std::move(map)), occupancy_(RequireMap(map_))
+NavigationContext::NavigationContext(std::shared_ptr<const GridMap> map, const AirLimits &limits,
+                                     const GroundLimits &ground)
+    : ground_limits_(ground), air_limits_(limits), map_(std::move(map)), occupancy_(requireMap(map_))
 {
     if (map_->cellCount() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
     {
         throw std::invalid_argument("map has too many cells for int32 node index");
     }
 
-    // occupancy_ 已在初始化列表中绑定 immutable map；scratch 也在构造阶段一次分配。
-    nodes_.resize(map_->cellCount());
-    heap_.reserve(map_->cellCount());
-
     // 所有可失败的初始化完成后才登记；构造失败不会泄漏计数。
     NavigationProfileRegistry::instance().acquireContext();
 }
 
-// 在分配整图缓冲和登记活跃会话之前，先拒绝不受支持的预算。
+// 在登记活跃会话之前，先拒绝不受支持的预算。
 NavResult<std::unique_ptr<NavigationContext>>
-NavigationContext::create(std::shared_ptr<const GridMap> map, const AirLimits &limits)
+NavigationContext::create(std::shared_ptr<const GridMap> map, const AirLimits &limits,
+                          const GroundLimits &ground)
 {
     if (!validAirLimits(limits))
     {
@@ -76,7 +74,15 @@ NavigationContext::create(std::shared_ptr<const GridMap> map, const AirLimits &l
             NavError::kInvalidArgument, "air limits invalid or already active");
     }
 
-    auto context = std::unique_ptr<NavigationContext>(new NavigationContext(std::move(map), limits));
+    const GroundLimits hard;
+    if (!ground.expanded || ground.expanded > hard.expanded || !ground.nodes ||
+        ground.nodes > hard.nodes)
+    {
+        return NavResult<std::unique_ptr<NavigationContext>>::failure(
+            NavError::kInvalidArgument, "invalid ground search limits");
+    }
+    auto context = std::unique_ptr<NavigationContext>(
+        new NavigationContext(std::move(map), limits, ground));
     return NavResult<std::unique_ptr<NavigationContext>>::success(std::move(context));
 }
 
@@ -89,27 +95,61 @@ NavigationContext::~NavigationContext()
     }
 }
 
-// 开始一次新查询：递增 generation 并清空 Heap 逻辑长度。
-// 不清扫全部 Node；只在 uint32 generation 回卷时执行 O(cellCount) 重置。
-// 不执行 I/O、加锁或 yield；调用者必须独占本 Context。
+// 每次搜索独占 Context。一次预留保证展开邻居时当前节点的引用不会因扩容失效。
 void NavigationContext::beginQuery()
 {
-    // 给本次搜索发一个新编号，上一轮的 g/parent/state 即使仍留在数组里，
-    // 只要编号不同就视作无效；不必为了短路径清扫整张大地图。
-    // 这只清理查询 scratch，不清空 Battle 的动态占位。
-    ++query_generation_;
-    if (query_generation_ == 0)
+    const auto capacity = std::min<std::size_t>(map_->cellCount(), ground_limits_.nodes);
+    nodes_.reserve(capacity);
+    heap_.reserve(capacity);
+    buckets_.resize(capacity);
+    nodes_.clear();
+    heap_.clear();
+    if (++query_generation_ == 0)
     {
-        // uint32 generation 回卷后必须清掉旧标记，避免几十亿次前的 Node 被误认为当前查询。
-        for (NodeScratch &node : nodes_)
-        {
-            node.generation = 0;
-        }
+        std::fill(buckets_.begin(), buckets_.end(), Bucket{});
         query_generation_ = 1;
     }
+}
 
-    heap_.clear();
-    visited_nodes_ = 0;
+// 乘法散列后取映射到桶范围的高位，避免地图行宽恰好是桶数倍数时整列冲突。
+std::size_t NavigationContext::bucketIndex(std::int32_t cell) const noexcept
+{
+    const std::uint32_t mixed = static_cast<std::uint32_t>(cell) * 2654435769u;
+    return (static_cast<std::uint64_t>(mixed) * buckets_.size()) >> 32;
+}
+
+// 只沿本轮同桶链比较完整格号，冲突不会改变节点身份或堆顺序。
+std::int32_t NavigationContext::findQueryNode(std::int32_t cell) const noexcept
+{
+    const auto &bucket = buckets_[bucketIndex(cell)];
+    if (bucket.generation != query_generation_)
+        return -1;
+    for (auto i = bucket.head; i >= 0; i = nodes_[i].next)
+    {
+        if (nodes_[i].cell == cell)
+            return i;
+    }
+    return -1;
+}
+
+// 已知格的降成本不走此入口。检查在写入前完成，旧代的链头不能带入本轮。
+std::int32_t NavigationContext::addQueryNode(std::int32_t cell, std::uint64_t cost,
+                                             std::int32_t parent)
+{
+    if (nodes_.size() >= ground_limits_.nodes)
+        return -1;
+    auto &bucket = buckets_[bucketIndex(cell)];
+    const auto index = static_cast<std::int32_t>(nodes_.size());
+    const auto next = bucket.generation == query_generation_ ? bucket.head : -1;
+    nodes_.push_back({cost, cell, parent, -1, next});
+    bucket = {query_generation_, index};
+    return index;
+}
+
+std::size_t NavigationContext::groundScratchBytes() const noexcept
+{
+    return nodes_.capacity() * sizeof(NodeScratch) + buckets_.capacity() * sizeof(Bucket) +
+           heap_.capacity() * sizeof(std::int32_t);
 }
 
 // 修改当前 Context 的单格规则；规则列表只保存例外，不按地图大小分配。
@@ -163,33 +203,6 @@ bool NavigationContext::allowsDynamicEntry(const GridPos &grid) const noexcept
     return entry == blocked_entry_cells_.end() || entry->x != grid.x || entry->z != grid.z;
 }
 
-// 返回 node_index 在当前 generation 的可变 scratch，首次触达时惰性初始化。
-// node_index 必须位于 [0, cellCount)；越界抛出 out_of_range。
-// 返回引用仍归本 Context 所有，不得跨下一次查询保存其语义。
-NavigationContext::NodeScratch &NavigationContext::touchNode(std::int32_t node_index)
-{
-    if (node_index < 0 || static_cast<std::size_t>(node_index) >= nodes_.size())
-    {
-        throw std::out_of_range("A* node_index outside scratch array");
-    }
-
-    NodeScratch &node = nodes_[static_cast<std::size_t>(node_index)];
-    if (node.generation != query_generation_)
-    {
-        // 例如上一轮编号 7、本轮编号 8：第一次访问此格才将它标为未发现。
-        // 同一轮再次访问时编号已一致，保留先前找到的成本、前驱和堆位置。
-        // g 的最大值代表“尚无路线”，-1 表示无前驱/不在堆中；这些都是
-        // 查询内部哨兵值，不会作为地图坐标或正式 Battle 数据发布。
-        // 只初始化本次查询真正访问的 Node；不对整张地图 memset。
-        node.generation   = query_generation_;
-        node.g_cost       = std::numeric_limits<std::uint64_t>::max();
-        node.parent_index = -1;
-        node.heap_index   = -1;
-        ++visited_nodes_;
-    }
-    return node;
-}
-
 AirState &NavigationContext::airState()
 {
     if (!air_)
@@ -200,15 +213,15 @@ AirState &NavigationContext::airState()
     }
     return *air_;
 }
-NavResult<bool> NavigationContext::setAirLimits(const AirLimits &l)
+NavResult<bool> NavigationContext::setAirLimits(const AirLimits &limits)
 {
-    if (air_ || !validAirLimits(l))
+    if (air_ || !validAirLimits(limits))
     {
         return NavResult<bool>::failure(NavError::kInvalidArgument,
                                         "air limits invalid or already active");
     }
 
-    air_limits_ = l;
+    air_limits_ = limits;
     return NavResult<bool>::success(true);
 }
 std::size_t NavigationContext::airMemoryBytes() const noexcept

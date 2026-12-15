@@ -39,7 +39,7 @@ inline NavigationProfile makeDefaultNavigationProfile(std::uint32_t unit_id)
     return profile;
 }
 
-// 验证 Profile 是否满足本课 A* 的整数成本与 heuristic 前提。
+// 验证 Profile 是否满足地面 A* 的整数成本与 heuristic 前提。
 // 成功返回 true；失败返回 kInvalidAgent + detail。
 inline NavResult<bool> validateNavigationProfile(const NavigationProfile &profile)
 {
@@ -66,7 +66,7 @@ inline NavResult<bool> validateNavigationProfile(const NavigationProfile &profil
     return NavResult<bool>::success(true);
 }
 
-// 把毫米制半径转换为第一课 clearance_cells 的保守需求。
+// 把毫米制半径转换为地图 clearance_cells 的保守需求。
 // cell_size_mm 必须 >0；返回值至少为 1，并在 uint8 范围饱和。
 inline std::uint8_t requiredClearanceCells(const NavigationProfile &profile,
                                            std::uint32_t            cell_size_mm)
