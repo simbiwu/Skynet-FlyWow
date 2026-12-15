@@ -94,16 +94,9 @@ side-view 2D：重力、跳跃和平台层，属于不同运动模型
 
 ## 开发规则
 
-所有实现和评审必须先遵守根目录 `AGENTS.md`，并加载 `skynet-flywow-coding-standard` Skill。远端固定为 `https://github.com/simbiwu/Skynet-FlyWow.git`；许可证和首个可发布版本在后续明确，不因仓库公开而自动假设开源许可证。
+先看 [AGENTS.md](AGENTS.md) 确认任务边界和所需 Skill。实现与评审代码遵守编码规范，审计、教学和规则维护按[工程任务入口](docs/README.md#工程任务入口)选择资料。
 
-当前仓库基线验证：
-
-```bash
-python3 -m unittest discover -s gateway/tests -p 'test_*.py'
-python3 -m unittest discover -s navigation/tests -p 'test_*.py'
-python3 -m unittest discover -s scripts/quality -p 'test_*.py'
-python3 scripts/quality/check_repository.py
-```
+仓库自检、Skill 结构、CI 范围及各类修改所需证据见[质量门禁](docs/质量门禁.md)。模块运行条件见各模块接入指南。
 
 ## Lua Binding
 
