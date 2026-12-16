@@ -194,18 +194,21 @@ function M.initialize(controller_config)
         return flywow_result.failure("HU_INVALID_OPTIONS", "需要 patch_path、root_path、service_path")
     end
 
+    -- 先确认发布包目录可用，避免批次开始后才发现无法扫描。
     local patch = hotupgrade_native.resolve(controller_config.patch_path .. "/.")
     if not patch.ok then
         return flywow_result.failure(patch.code, "Patch 根目录不可用")
     end
-    local patch_root = patch.value
 
+    -- 扫描发布包使用独立的根目录，正式文件的部署和恢复使用宿主根目录。
+    local patch_root = patch.value
     local root = hotupgrade_native.resolve(controller_config.root_path .. "/.")
     if not root.ok then
         return flywow_result.failure(root.code, "宿主项目根目录不可用")
     end
-    local root_path = root.value
 
+    -- 以宿主真实路径为基准校验 Service 子目录，确保入口文件按宿主目录布局识别。
+    local root_path = root.value
     local service = hotupgrade_native.resolve(root_path, controller_config.service_path)
     if not service.ok then
         return flywow_result.failure(service.code, "Service 相对目录无效: " .. controller_config.service_path)
@@ -786,6 +789,7 @@ local function freeze_patch_files(controller, batch)
         return flywow_result.failure("HU_INVALID_PATCH", "需要相对 patch_root 的 patch_dir")
     end
 
+    -- 只扫描本批指定的子目录，空包和目录访问失败分别返回对应诊断。
     local scan = hotupgrade_native.list_lua(controller.patch_root, batch.patch_dir)
     if not scan.ok then
         local code = scan.code
@@ -1192,6 +1196,7 @@ local function complete_batch(controller, batch)
         end
     end
 
+    -- 先保存终态并释放活动批次，再唤醒等待者，确保它们读到完整结果。
     controller.last_batch = record
     controller.active_batch = nil
     controller:wake_lifecycle()
@@ -1343,6 +1348,7 @@ local function handle_status_request(controller, request)
         return flywow_result.success({lifecycle = lifecycle, recovery_required = recovery_required})
     end
 
+    -- 活动批次按当前进度生成快照，已结束的批次只保留最近一份终态。
     local batch_status
     if controller.active_batch and controller.active_batch.batch_id == request.batch_id then
         batch_status = batch_status_record(controller.active_batch)

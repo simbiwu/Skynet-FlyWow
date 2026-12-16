@@ -72,20 +72,20 @@ local function resolve_module_identity(name)
         return flywow_result.failure("HU_INVALID_PATH", "可更新模块不支持 package.preload: " .. name)
     end
 
-    -- Native 跟随符号链接得到文件真实路径；后续确认文件在 root_path 内并登记模块名时都使用它。
+    -- 跟随符号链接，避免仅凭加载路径误判文件归属。
     local resolved = hotupgrade_native.resolve(source_path)
     if not resolved.ok then
         return resolved
     end
-    local resolved_path = resolved.value
 
-    -- 拼出宿主根目录前缀并确认真实文件位于该目录内，拒绝通过符号链接越出 root_path 的文件。
+    -- 目录校验和模块登记都使用解析后的真实路径。
+    local resolved_path = resolved.value
     local root_prefix = root_path == "/" and "/" or root_path .. "/"
     if resolved_path:sub(1, #root_prefix) ~= root_prefix then
         return flywow_result.failure("HU_INVALID_PATH", "模块文件不在 root_path 内: " .. resolved_path)
     end
 
-    -- 检查真实路径仍在宿主根目录内，再从相对 Lua 文件路径生成 Controller 模块名。
+    -- 去掉宿主根目录前缀，从相对 Lua 文件路径生成 Controller 模块名。
     local host_relative_path = resolved_path:sub(#root_prefix + 1)
     if host_relative_path:sub(-4) ~= ".lua" or host_relative_path:find("\\", 1, true) then
         return flywow_result.failure("HU_INVALID_PATH", "模块必须对应宿主目录中的 Lua 文件: " .. host_relative_path)
@@ -283,6 +283,8 @@ local function validate_new_modules(new_modules)
     if type(new_modules) ~= "table" or getmetatable(new_modules) ~= nil then
         return flywow_result.failure("HU_SERVICE_STAGE_FAILED", "new_modules 必须是普通数组")
     end
+
+    -- 正整数下标互不重复，条目数等于最大下标才能保证 ipairs 不会在中途停止。
     local item_count = 0
     local last_index = 0
     for index, module_name in pairs(new_modules) do
@@ -524,11 +526,14 @@ local function update_batch(batch, request)
     if patch.ok and #request.modules > 0 then
         modules = hotupgrade_module_patch.stage(request.modules, module_state.declared_modules)
     end
+
     -- 普通候选也可能引用新依赖，直到 Stage 完成才撤销加载权限。
     batch.new_module_context = nil
     if not patch.ok then
         return patch
     end
+
+    -- 先提交普通模块并保留回退记录，再让 Service 的状态迁移使用新实现。
     local service_patch = patch.value
     if modules then
         if not modules.ok then
@@ -851,7 +856,7 @@ local function load_and_register_module(module_identity, authorized_batch_id)
     -- 申请许可可能让出协程，在实际加载前保存两个缓存槽。
     local attempt =
     {
-        cache_snapshot =
+        cache_snapshot = -- 加载或登记失败时，按各自的旧值恢复两个 package.loaded 缓存槽。
         {
             module          = package.loaded[require_name],   -- 原始名称的旧值。
             canonical_alias = package.loaded[canonical_name], -- 规范别名的旧值。
@@ -878,17 +883,20 @@ local function load_and_register_module(module_identity, authorized_batch_id)
         return flywow_result.success(attempt.module_exports)
     end
 
-    -- 只撤销本次新增的映射和声明，已有合法缓存必须保留。
+    -- 恢复两个缓存槽，只删除本次加载建立的源码映射。
     package.loaded[require_name] = attempt.cache_snapshot.module
     package.loaded[canonical_name] = attempt.cache_snapshot.canonical_alias
     if attempt.source_mapping_added then
         module_state.module_sources[attempt.module_exports] = nil
     end
+
+    -- 旧声明可能仍被其他调用方使用，只撤销本次补登的路径。
     if added then
         module_state.declared_modules[host_relative_path] = nil
     end
+
+    -- 本地回退完成后再通知 Controller 释放许可，取消失败也保留原始错误。
     if permit_id then
-        -- 尽力取消许可，保留引发回退的原始错误。
         call_controller("cancel_module_load", {host_relative_path = host_relative_path, permit_id = permit_id})
     end
     return result
