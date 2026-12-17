@@ -3,6 +3,8 @@ local skynet = require "skynet"
 local flywow_result = require "flywow_result"
 local flywow_common = require "flywow_common"
 local gateway_common = require "flywow_gateway_common"
+local gateway_handshake = require "flywow_gateway_handshake"
+local gateway_codec = require "flywow_gateway_codec"
 local gateway_tcp = require "flywow_gateway_tcp"
 local socket = require "skynet.socket"
 local websocket = require "http.websocket"
@@ -13,11 +15,7 @@ local module_state =
 {
     phase              = "created",  -- Worker 生命周期；created/running/stopping/stopped。
     gateway_config     = nil,        -- 通过 start 校验后的只读配置；由 start 一次写入，后续运行阶段读取。
-
-    gateway_handle   = nil,          -- 本 Worker 所属的 Gateway 入口，接收路由删除和配额归还通知。
-
-    handshake_module = require "flywow_gateway_handshake", -- 本 Worker 的握手模块；start 设置密码实现和超时，接入时创建连接握手状态。
-    codec_module     = require "flywow_gateway_codec",     -- 本 Worker 的编解码模块；start 加载协议定义，收发业务帧时复用。
+    gateway_handle     = nil,        -- 本 Worker 所属的 Gateway 入口，接收路由删除和配额归还通知。
 
     connections        = {},         -- connection_id -> 本 Worker 独占的连接上下文。
     connections_by_fd  = {},         -- fd -> 本 Worker 的连接上下文；供传输回调反查。
@@ -54,7 +52,7 @@ end
 local function update_connection_deadline(connection, read_started_ms)
     local gateway_config = module_state.gateway_config --[[@as GatewayConfig]] -- 本 Worker 的超时配置来源。
     local deadline_ms -- 握手未完成时使用握手时限，完成后使用业务空闲时限。
-    if module_state.handshake_module.ready(connection.handshake) then
+    if gateway_handshake.ready(connection.handshake) then
         deadline_ms = calculate_deadline_ms(connection.last_message_at_ms, gateway_config.idle_timeout_ms)
     else
         deadline_ms = calculate_deadline_ms(connection.handshake.started_ms, gateway_config.handshake_timeout_ms)
@@ -116,7 +114,7 @@ local function dispatch_payload(connection, payload)
     end
 
     -- 先把不可信 Protobuf bytes 解为 Envelope；codec 失败以结果返回，不用 pcall 包内部模块。
-    local envelope_result = module_state.codec_module.decode_envelope(payload) -- 解码结果；失败时含 codec 错误码与诊断。
+    local envelope_result = gateway_codec.decode_envelope(payload) -- 解码结果；失败时含 codec 错误码与诊断。
     if not envelope_result.ok then
         log_payload_error(connection, "ENVELOPE_DECODE", envelope_result.message)
         return envelope_result
@@ -135,7 +133,7 @@ local function dispatch_payload(connection, payload)
     -- 只按生成 registry 中的 command 定义解释 body，不从客户端输入推导消息类型。
     -- Codec 一次查表区分未知命令与缺少 request 类型，再执行 body 解码。
     local request_result =
-        module_state.codec_module.decode_request(envelope.command, envelope.body) -- 解码后的业务 record 或 codec 错误。
+        gateway_codec.decode_request(envelope.command, envelope.body) -- 解码后的业务 record 或 codec 错误。
     if not request_result.ok then
         log_payload_error(connection, request_result.code == "UNKNOWN_COMMAND" and "UNKNOWN_COMMAND" or "REQUEST_DECODE", request_result.message)
         return request_result
@@ -199,7 +197,7 @@ end
 ---@param bytes string 一条完整握手消息；不跨调用保存。
 ---@return FlyWowResult<nil> 成功表示传输已接受握手响应。最终一步还会提交本地 ready。
 local function process_handshake(connection, bytes)
-    local received = module_state.handshake_module.receive(connection.handshake, bytes) -- 当前阶段的响应或握手错误。
+    local received = gateway_handshake.receive(connection.handshake, bytes) -- 当前阶段的响应或握手错误。
     if not received.ok then
         return handshake_failure(connection, received)
     end
@@ -215,7 +213,7 @@ local function process_handshake(connection, bytes)
     end
 
     -- 最终确认再次核对握手总期限，成功后才能从握手计时切换到空闲计时。
-    local confirmed = module_state.handshake_module.confirm(connection.handshake) -- 确认成功时已释放密码对象。
+    local confirmed = gateway_handshake.confirm(connection.handshake) -- 确认成功时已释放密码对象。
     if not confirmed.ok then
         return handshake_failure(connection, confirmed)
     end
@@ -231,12 +229,12 @@ local function process_handshake(connection, bytes)
     return confirmed
 end
 
---- WebSocket 回调收到完整 binary 消息后调用；由 Worker 决定按握手还是业务 Envelope 处理。
----@param connection GatewayConnection WebSocket 回调从 fd 索引找到的活动连接，用于读取握手状态。
----@param payload string Skynet 已拼好的完整 binary 消息。
----@return FlyWowResult<nil> 握手响应或业务投递的结果；失败时由 WebSocket 回调关闭连接。
-local function on_websocket_message(connection, payload)
-    if module_state.handshake_module.ready(connection.handshake) then
+--- TCP 和 WebSocket 共用完整帧入口，握手确认后才允许投递业务请求。
+---@param connection GatewayConnection 当前传输持有的活动连接。
+---@param payload string TCP 去掉长度头后的帧体或 WebSocket 完整二进制消息。
+---@return FlyWowResult<nil> 握手或业务投递结果，失败时由传输入口关闭连接。
+local function process_frame(connection, payload)
+    if gateway_handshake.ready(connection.handshake) then
         return dispatch_payload(connection, payload)
     end
 
@@ -278,7 +276,7 @@ local function initialize_worker()
 
     -- 命令表加载成功后验证其字段和命令 ID，防止无效协议索引进入运行状态。
     -- 生成表由 codec 独占校验与查询；Gateway 只传递构建产物。
-    local codec_result = module_state.codec_module.init(
+    local codec_result = gateway_codec.init(
         {
             descriptor_path = gateway_config.descriptor_path, -- 宿主生成的 Protobuf descriptor 文件。
             registry        = registry, -- 构建生成的协议表，由 codec 校验并持有。
@@ -295,12 +293,7 @@ local function initialize_worker()
     end
 
     -- 握手模块和超时堆使用同一张配置表及同一个毫秒时钟。
-    local handshake_result = module_state.handshake_module.init(gateway_config, crypto, flywow_common.now_ms)
-    if not handshake_result.ok then
-        return handshake_result
-    end
-
-    return flywow_result.success()
+    return gateway_handshake.init(gateway_config, crypto, flywow_common.now_ms)
 end
 
 --- 运行一个已登记 TCP 连接；本协程串行读取和投递，直到 EOF、错误或 Service 停止。
@@ -308,11 +301,11 @@ end
 --- TCP 模块检查长度头并返回帧体；本函数选择业务握手或 Envelope 处理路径。
 --- 读取 Socket 时 yield；投递不等待业务。退出后由 on_accept_client 外层协程统一关闭连接。
 ---@param connection GatewayConnection Gateway 独占的 TCP 连接。
----@return string 退出原因。外层协程只在捕获异常时记录诊断，再统一清理连接。
+---@return nil 会话结束后由外层协程释放连接。
 local function run_tcp_session(connection)
     -- TCP 协程开始前，超时或停止流程可能已摘除这条连接。
     if connection.closed then
-        return "tcp session ended"
+        return
     end
 
     -- 接管 Listener 分派的 fd。socket.start 等待底层确认期间可能 yield。
@@ -320,7 +313,7 @@ local function run_tcp_session(connection)
     local opened, open_error = socket.start(fd) -- Skynet 原生接口的返回值；成功为原 fd，失败为 nil 和诊断文本。
 
     if connection.closed then
-        return "tcp session ended"
+        return
     end
 
     -- pinned socket.start 成功返回原 fd；运行时失败按连接错误清理，不用 assert 表达。
@@ -333,7 +326,7 @@ local function run_tcp_session(connection)
             connection_id = connection.connection_id, -- 标识本次启动失败的逻辑连接。
         }
         )
-        return "socket start failed"
+        return
     end
 
     -- 写队列积压按传输失败收尾，队列清空通知无需处理。
@@ -357,10 +350,9 @@ local function run_tcp_session(connection)
 
     -- Worker 决定握手或业务阶段，TCP 模块负责读取并验证完整帧。
     while not connection.closed and module_state.phase == "running" do
-        local ready = module_state.handshake_module.ready(connection.handshake)
         local expected_size
-        if not ready then
-            expected_size = module_state.handshake_module.expected_size(connection.handshake)
+        if not gateway_handshake.ready(connection.handshake) then
+            expected_size = gateway_handshake.expected_size(connection.handshake)
         end
 
         local read_result = gateway_tcp.read_frame(connection, gateway_common.MAX_FRAME_BYTES, expected_size, update_connection_deadline) -- 帧读取结果，等待期间由 TCP 回调维护读取期限。
@@ -381,17 +373,11 @@ local function run_tcp_session(connection)
             break
         end
 
-        local frame_result
-        if ready then
-            frame_result = dispatch_payload(connection, payload)
-        else
-            frame_result = process_handshake(connection, payload)
-        end
+        local frame_result = process_frame(connection, payload)
         if not frame_result.ok then
             break
         end
     end
-    return "tcp session ended"
 end
 
 --- 将已编码的业务帧写入连接；写入失败时记录原因并关闭连接。
@@ -430,7 +416,7 @@ function module_handler.on_start(source, gateway_config, epoch)
     -- 协议和握手依赖就绪后再配置 WebSocket 回调并发布运行状态。
     local start_result = initialize_worker()
     if start_result.ok then
-        ws_handler.init(module_state, on_websocket_message, update_connection_deadline)
+        ws_handler.init(module_state, process_frame, update_connection_deadline)
         module_state.phase = "running"
         skynet.fork(run_timeout_loop)
     else
@@ -454,7 +440,7 @@ function module_handler.on_accept_client(fd, peer, connection_id)
     end
 
     -- 为已接受的连接建立当前 Worker 独占的握手和传输记录。
-    local handshake = module_state.handshake_module.accept() -- 新连接的握手状态及接纳起点。
+    local handshake = gateway_handshake.accept() -- 新连接的握手状态及接纳起点。
     ---@type GatewayConnection
     local connection =
     {
@@ -498,13 +484,13 @@ function module_handler.on_accept_client(fd, peer, connection_id)
         update_connection_deadline(connection)
         -- 捕获 start/read/driver 异常，保证异常退出也释放连接；清理不向业务发送错误响应。
         skynet.fork(function()
-            local session_ok, session_result = pcall(run_tcp_session, connection)
+            local session_ok, session_error = pcall(run_tcp_session, connection)
             if not session_ok then
                 gateway_common.log_event(
                 {
                     kind          = "error", -- TCP 会话异常。
                     code          = "TCP_SESSION", -- 区分会话异常与协议拒绝。
-                    message       = tostring(session_result), -- 保留原生调用异常原因。
+                    message       = tostring(session_error), -- 保留原生调用异常原因。
                     connection_id = connection.connection_id, -- 当前连接的逻辑编号，用于关联诊断。
                 }
                 )
@@ -541,13 +527,13 @@ function module_handler.on_send_data(message)
     local connection -- 单播目标，广播时保持为空。
     if message.connection_id ~= 0 then
         connection = module_state.connections[message.connection_id]
-        if not connection or not module_state.handshake_module.ready(connection.handshake) then
+        if not connection or not gateway_handshake.ready(connection.handshake) then
             return
         end
     end
 
     -- 每条消息在本 Worker 编码一次，广播时复用同一份字节。
-    local encode_result = module_state.codec_module.encode_response(
+    local encode_result = gateway_codec.encode_response(
         message.command_id,
         module_state.gateway_config.protocol_version,
         message.data
@@ -581,7 +567,7 @@ function module_handler.on_send_data(message)
     -- 写入失败后的关闭可能 yield；先固定目标，避免等待期间连接索引变化影响遍历。
     local connections = {} -- 固定广播开始时的就绪集合，等待期间不接纳新的广播目标。
     for _, current_connection in pairs(module_state.connections) do
-        if module_state.handshake_module.ready(current_connection.handshake) then
+        if gateway_handshake.ready(current_connection.handshake) then
             connections[#connections + 1] = current_connection
         end
     end

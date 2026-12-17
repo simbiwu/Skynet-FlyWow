@@ -12,6 +12,8 @@ local received = {} -- Handler 收到的解码请求和断开通知。
 local next_handle = 10 -- Worker 创建时分配的可区分 handle。
 local now_tick = 0 -- 所有 Service 使用的单调 Tick，每 Tick 为 10ms。
 local fail_worker_start = false -- 下一次启动时注入 Codec 初始化失败。
+local accept_failure -- 仅模拟 accept_client 未入队，后续业务发送不受影响。
+local listener_closes = 0 -- 每次启动独占监听 fd，失败或取消时只能关闭一次。
 local pause_stage -- 指定启动等待点，测试显式恢复协程。
 local awakened -- stop 等待 start 交回资源时的唤醒对象。
 local accepts -- Gateway 提交给 Socket 的监听回调。
@@ -93,6 +95,9 @@ create_service = function(handle, filename)
     end
     skynet.call = function(target, _, command, ...)
         assert(target ~= ".handler", "数据路径不能同步等待业务 Handler")
+        if command == "start" then
+            service.worker_config = ... -- 记录 Listener 交给 Worker 的规范化配置。
+        end
         local reply = dispatch(target, handle, 1, command, ...)
         if command == "start" and pause_stage == "initialize" then
             coroutine.yield()
@@ -100,6 +105,14 @@ create_service = function(handle, filename)
         return reply
     end
     skynet.send = function(target, _, command, ...)
+        if command == "accept_client" and accept_failure then
+            if accept_failure == "throw" then
+                error("accept send failed")
+            elseif accept_failure == "invalid" then
+                return nil
+            end
+            return false
+        end
         queue[#queue + 1] =
         {
             target = target, -- 消息目标，保留 Handler 名称以检查宿主配置是否被使用。
@@ -118,6 +131,9 @@ create_service = function(handle, filename)
     end
     socket.start = function(fd, callback)
         if callback then
+            if pause_stage == "fail_listener" then
+                return nil, "listener failed"
+            end
             accepts = callback
         end
         if pause_stage == "start_listener" then
@@ -127,7 +143,12 @@ create_service = function(handle, filename)
     end
     socket.close_fd = function(fd) closed[fd] = true end
     socket.invalid = function() return true end
-    socket.close = socket.close_fd
+    socket.close = function(fd)
+        if fd == 100 then
+            listener_closes = listener_closes + 1
+        end
+        socket.close_fd(fd)
+    end
     local ws = {}
     ws.accept = function(_, handler) service.ws = handler; return true end
     ws.is_close = function(fd) return closed[fd] == true end
@@ -227,7 +248,19 @@ local config =
     handler_service = ".handler", -- 入站请求直接投递该业务 Service。
     handshake_timeout_ms = 1000, -- 便于测试未完成握手的连接到期。
 }
+-- 配置错误不能启动 Worker，修正后同一 Listener 仍可启动。
+for _, field in ipairs({"read_timeout_ms", "idle_timeout_ms", "handshake_timeout_ms"}) do
+    local original = config[field] -- 校验后恢复缺省值或本场景显式期限。
+    for _, invalid in ipairs({false, 0, -1, 1.5}) do
+        config[field] = invalid
+        local rejected = dispatch(1, 8, 1, "start", config)
+        assert(not rejected.ok and rejected.code == "GATEWAY_CONFIG_INVALID" and rejected.details.field == field)
+    end
+    config[field] = original
+end
 assert(dispatch(1, 8, 1, "start", config).ok)
+assert(gateway.worker_config.read_timeout_ms == 30000 and gateway.worker_config.idle_timeout_ms == 300000)
+assert(gateway.worker_config.handshake_timeout_ms == 1000)
 assert(not dispatch(1, 8, 1, "start", config).ok)
 accepts(20, "A")
 accepts(21, "B")
@@ -279,6 +312,17 @@ assert(closed[21] and not closed[20])
 local before = #queue
 dispatch(1, 99, 0, "send_data", outbound)
 assert(#queue == before, "释放后的连接路由必须删除")
+-- 只剩一个配额。每次接管失败后既不能留下路由，也不能阻塞下一次接入。
+for index, failure in ipairs({"invalid", "rejected", "throw"}) do
+    accept_failure = failure
+    local fd = 50 + index
+    accepts(fd, "rejected")
+    assert(closed[fd] and #queue == 0)
+    outbound.connection_id = 2 + index
+    dispatch(1, 99, 0, "send_data", outbound)
+    assert(#queue == 0, "未入队的接管请求不能留下路由")
+end
+accept_failure = nil
 accepts(23, "C")
 drain()
 assert(not closed[23], "归还配额后应允许新接入")
@@ -303,6 +347,7 @@ assert(services[13].exited and accepts == nil)
 -- 在各启动等待边界插入 stop，必须先清理本轮 Worker，stop 才能返回。
 fail_worker_start = false
 for index, stage in ipairs({"create", "initialize", "listen", "start_listener"}) do
+    listener_closes = 0
     local handle = 100 + index
     create_service(handle, "gateway/service/flywow_gateway.lua")
     pause_stage = stage
@@ -325,12 +370,27 @@ for index, stage in ipairs({"create", "initialize", "listen", "start_listener"})
     assert(awakened == stopper)
     assert(coroutine.resume(stopper))
     assert(stop_result.ok and coroutine.status(stopper) == "dead")
+    local bound = stage == "listen" or stage == "start_listener"
+    assert(listener_closes == (bound and 1 or 0))
 end
+
+-- 监听启动失败时由 start 回收全部临时资源，后续 stop 不得重复关闭。
+listener_closes = 0
+pause_stage = "fail_listener"
+create_service(105, "gateway/service/flywow_gateway.lua")
+local listen_failure = dispatch(105, 8, 1, "start", config)
+pause_stage = nil
+assert(not listen_failure.ok and listen_failure.code == "GATEWAY_LISTENER_START_FAILED")
+assert(services[next_handle].exited and services[next_handle - 1].exited)
+assert(dispatch(105, 8, 1, "stop").ok and listener_closes == 1)
+
 -- 同一 Worker 停机时，第一个关闭挂起，另一个连接先由 WS 回调摘除。
 config.worker_count = 1
 config.max_clients = 3
-create_service(200, "gateway/service/flywow_gateway.lua")
+config.handshake_timeout_ms = nil
+local stop_gateway = create_service(200, "gateway/service/flywow_gateway.lua")
 assert(dispatch(200, 8, 1, "start", config).ok)
+assert(stop_gateway.worker_config.handshake_timeout_ms == 10000)
 local worker = services[next_handle] -- 本实例只有一个 Worker，遍历顺序不影响选择。
 for fd = 30, 32 do
     accepts(fd, "stop")

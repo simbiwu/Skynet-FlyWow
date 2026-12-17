@@ -431,7 +431,7 @@ node "$SAMPLE/client.mjs" websocket
 现在沿 B 的入场请求追踪当前源码。客户端先等待 connectGateway Promise 完成，再发送 08 04 10 01 1a 02 08 02。前六字节是版本 4、命令 1、body 长度 2，末尾 08 02 是玩家 2。
 
 1. gateway/service/flywow_gateway.lua 的 on_accept 在 Listener 中分配逻辑编号并先占配额，再 send accept_client 给选定 Worker。Handler 始终看不到底层 fd。
-2. Worker 的 on_accept_client 建立本地连接状态。WebSocket 接入进入 gateway/lualib/flywow_ws_handler.lua，完整二进制消息回到 Worker 的 on_websocket_message。
+2. Worker 的 on_accept_client 建立本地连接状态。WebSocket 接入进入 gateway/lualib/flywow_ws_handler.lua，完整二进制消息和 TCP 去掉长度头后的帧体都交给 Worker 的 process_frame。
 3. 未 ready 时进入 process_handshake。HELLO 67 字节、CHALLENGE 99 字节、PROOF 与 READY 各 33 字节。gateway/lualib/flywow_gateway_handshake.lua 驱动状态，Native 执行 P-256、HKDF 和 HMAC。SERVER_READY 提交写入后 Worker confirm，释放握手临时资源。客户端验证服务端证明后 Promise 完成，调用者恢复并发送业务。
 4. ready 后进入 Worker 的 dispatch_payload，Codec 解 Envelope、检查版本与命令、按 Registry 解 body，然后异步 send_data 给 Handler。Handler 的 source 是该 Worker handle。
 5. 回到 gateway_lab.lua 的 on_request。Handler 登记玩家，向 gateway_handle 发正 connection_id 的 send_data。Gateway 从连接路由表定位 Worker，再异步转发。Worker 的 on_send_data 校验 epoch、连接与 ready，编码后写该连接。

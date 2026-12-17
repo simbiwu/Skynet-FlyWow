@@ -9,7 +9,6 @@ local module_state =
 {
     startup_cleanup    = nil, -- 启动取消清理结果，由等待中的 stop 汇总。
     startup_waiter     = nil, -- 启动未收尾时等待清理完成的首次 stop 协程。
-    startup_active     = false, -- start 拥有临时 Worker/fd；结束后唤醒 stop。
     phase              = "created",  -- Service 生命周期；created/starting/running/stopping/stopped。
     gateway_config     = nil,        -- 通过 start 校验后的只读配置；由 start 一次写入，后续运行阶段读取。
     listen_fd          = nil,        -- 监听 Socket fd；关闭后清空。
@@ -78,7 +77,7 @@ end
 --- 为 accepted fd 分配连接编号和全局配额，再异步交给所属 Worker。
 ---@param fd integer Skynet 监听回调传入的连接 fd，尚未由 Lua Socket 层接管。
 ---@param peer string Skynet 提供的对端地址，供 Worker 接入传输时使用。
----@return nil 允许接入时由 Worker 接管 fd；阶段、配额或连接编号检查拒绝时由 Listener 关闭。
+---@return nil 允许接入时由 Worker 接管 fd；接入被拒或投递失败时由 Listener 关闭。
 local function on_accept(fd, peer)
     if module_state.phase ~= "running"
         or module_state.connection_count >= module_state.gateway_config.max_clients
@@ -98,7 +97,14 @@ local function on_accept(fd, peer)
     -- 投递前占用配额，等待 Worker 接管的连接也计入全局上限。
     module_state.connection_workers[connection_id] = worker_handle
     module_state.connection_count = module_state.connection_count + 1
-    skynet.send(worker_handle, "lua", "accept_client", fd, peer, connection_id)
+    local sent, session = pcall(skynet.send, worker_handle, "lua", "accept_client", fd, peer, connection_id)
+    -- 普通 send 成功返回 0。未入队时没有 Worker 会归还配额，fd 仍归 Listener。
+    if not sent or not session then
+        module_handler.on_connection_released(connection_id)
+        socket.close_fd(fd)
+        skynet.error("GATEWAY_ACCEPT_FAILED worker=", worker_handle,
+            " connection_id=", connection_id, " error=", tostring(session))
+    end
 end
 
 --- 宿主统一向 Gateway 提交单播或广播；入口只定位 Worker，编码和网络写入由 Worker 完成。
@@ -161,7 +167,6 @@ function module_handler.on_start(startup_config)
     module_state.gateway_config = gateway_config
     module_state.epoch = tostring(skynet.self()) .. ":" .. tostring(skynet.hpc())
     module_state.phase = "starting"
-    module_state.startup_active = true
 
     local worker_handles = {} -- 本次启动创建的 Worker；监听就绪前由 start 负责回收。
 
@@ -169,10 +174,10 @@ function module_handler.on_start(startup_config)
     ---@param failure FlyWowResult<nil> 导致本次启动失败的结果。
     ---@return FlyWowResult<nil> 原失败结果。
     local function fail_start(failure)
-        module_state.startup_cleanup = stop_workers(worker_handles)
+        local cleanup = stop_workers(worker_handles)
 
-        module_state.startup_active = false
         if module_state.startup_waiter then
+            module_state.startup_cleanup = cleanup
             skynet.wakeup(module_state.startup_waiter)
         end
 
@@ -234,30 +239,14 @@ function module_handler.on_start(startup_config)
         ))
     end
 
-    -- bind 完成后把 fd 所有权交给 Service 状态，供 stop 与启动失败路径清理。
-    module_state.listen_fd = listen_fd
-
-    -- 启动监听失败时，只有仍持有监听 fd 的路径才负责关闭它。
-    local start_ok, started_fd, start_error = pcall( -- 驱动启动状态、成功 fd 或错误值。
-        socket.start,
-        listen_fd,
-        on_accept
-    )
-    if not start_ok or started_fd ~= listen_fd then
-        if module_state.listen_fd == listen_fd then
-            module_state.listen_fd = nil
-            pcall(socket.close, listen_fd)
-        end
-
-        local failure = start_ok and start_error or started_fd
-        return fail_start(flywow_result.failure("GATEWAY_LISTENER_START_FAILED", tostring(failure)))
-    end
-
-    -- socket.start 可能 yield。若停止阶段已经开始，按当前 fd 所有权收尾。
-    if module_state.phase ~= "starting" then
-        if module_state.listen_fd == listen_fd then
-            module_state.listen_fd = nil
-            pcall(socket.close, listen_fd)
+    -- socket.start 等待驱动确认时 stop 可能介入。启动协程独占 fd，直到监听就绪。
+    local start_ok, started_fd, start_error = pcall(socket.start, listen_fd, on_accept)
+    local start_failed = not start_ok or started_fd ~= listen_fd
+    if start_failed or module_state.phase ~= "starting" then
+        pcall(socket.close, listen_fd)
+        if start_failed then
+            local failure = start_ok and start_error or started_fd
+            return fail_start(flywow_result.failure("GATEWAY_LISTENER_START_FAILED", tostring(failure)))
         end
         return fail_start(flywow_result.failure(
             "GATEWAY_START_INTERRUPTED",
@@ -265,9 +254,9 @@ function module_handler.on_start(startup_config)
         ))
     end
 
-    -- 监听就绪后交付 Worker 池，后续由 stop 统一回收。
+    -- 一次交付监听 fd 和 Worker 池，后续由 stop 统一回收。
+    module_state.listen_fd = listen_fd
     module_state.worker_handles = worker_handles
-    module_state.startup_active = false
     module_state.phase = "running"
     skynet.error(
         "FLYWOW_GATEWAY_READY transport=",
@@ -301,10 +290,11 @@ function module_handler.on_stop()
     end
 
     -- 首次调用独占清理；重复调用立即返回，不等待其完成。
+    local was_starting = module_state.phase == "starting"
     module_state.phase = "stopping"
 
     -- start 的局部资源仍由它清理；首次 stop 等待交接完成再确认。
-    if module_state.startup_active then
+    if was_starting then
         module_state.startup_waiter = coroutine.running()
         skynet.wait(module_state.startup_waiter)
         module_state.startup_waiter = nil
@@ -354,8 +344,8 @@ function module_handler.on_stop()
     end
 end
 
---- Worker 归还配额时更新 Listener 持有的接纳计数。
----@param connection_id integer Worker 首次摘除时归还的连接编号，用于删除其路由。
+--- 接管投递失败或 Worker 首次摘除连接时，归还 Listener 的路由和配额。
+---@param connection_id integer 本次释放的逻辑连接编号。
 ---@return nil 删除连接路由并同步递减接纳配额。
 function module_handler.on_connection_released(connection_id)
     module_state.connection_workers[connection_id] = nil

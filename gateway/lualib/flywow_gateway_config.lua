@@ -27,6 +27,18 @@ local function validate_integer_config(config_value, config_name, min_value, max
     return flywow_result.success(config_value)
 end
 
+--- 仅在宿主省略字段时使用默认期限，显式传入 false 或零仍应报错。
+---@param value any 宿主提供的毫秒数，nil 表示缺省。
+---@param name string 用于定位配置错误的字段名。
+---@param default_ms integer 对应阶段的默认毫秒数。
+---@return FlyWowResult<integer> 正整数期限或带字段名的配置错误。
+local function validate_timeout_ms(value, name, default_ms)
+    if value == nil then
+        value = default_ms
+    end
+    return validate_integer_config(value, name, 1, math.maxinteger)
+end
+
 --- 校验并复制宿主配置；运行期间 Gateway 不再读取调用方可变 table。
 ---@param startup_config GatewayStartConfig 宿主传入的完整启动配置；本函数只读取配置字段。
 ---@return FlyWowResult<GatewayConfig> 成功 value 为已验证副本；字段无效时返回 GATEWAY_CONFIG_INVALID。
@@ -129,46 +141,28 @@ function M.normalize_config(startup_config)
     -- 记录 Envelope 版本，供消息入口和出站编码使用。
     normalized.protocol_version = validation_result.value
 
-    local candidate = startup_config.read_timeout_ms
-    if candidate == nil then
-        candidate = 30000
-    end
-
-    -- 仅缺省时补默认值；显式输入原样交给下方整数边界校验。
-    validation_result = validate_integer_config(candidate, "read_timeout_ms", 1, math.maxinteger)
+    validation_result = validate_timeout_ms(startup_config.read_timeout_ms, "read_timeout_ms", 30000)
     if not validation_result.ok then
         return validation_result
     end
 
-    -- 保存 TCP 读取与 WebSocket Upgrade 的毫秒期限。
+    -- 限制 TCP 单次定长读取和 WebSocket 升级等待时间。
     normalized.read_timeout_ms = validation_result.value
 
-    candidate = startup_config.idle_timeout_ms
-    if candidate == nil then
-        candidate = 300000
-    end
-
-    -- 仅缺省时补默认值；显式输入原样交给下方整数边界校验。
-    validation_result = validate_integer_config(candidate, "idle_timeout_ms", 1, math.maxinteger)
+    validation_result = validate_timeout_ms(startup_config.idle_timeout_ms, "idle_timeout_ms", 300000)
     if not validation_result.ok then
         return validation_result
     end
 
-    -- 保存完整客户端消息之间的毫秒空闲期限。
+    -- 只有完整业务消息才能刷新空闲期限，分段到达的字节不续期。
     normalized.idle_timeout_ms = validation_result.value
 
-    candidate = startup_config.handshake_timeout_ms
-    if candidate == nil then
-        candidate = 10000
-    end
-
-    -- 仅缺省时补默认值；显式输入原样交给下方整数边界校验。
-    validation_result = validate_integer_config(candidate, "handshake_timeout_ms", 1, math.maxinteger)
+    validation_result = validate_timeout_ms(startup_config.handshake_timeout_ms, "handshake_timeout_ms", 10000)
     if not validation_result.ok then
         return validation_result
     end
 
-    -- 保存从连接登记起算的握手毫秒期限。
+    -- 握手期限从连接登记起算，切换握手阶段不重新计时。
     normalized.handshake_timeout_ms = validation_result.value
 
     -- 协议文件与 handler 名称由宿主组合根提供，必须是非空字符串。

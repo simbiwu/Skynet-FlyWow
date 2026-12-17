@@ -1,6 +1,7 @@
 local skynet = require "skynet"
 local flywow_result = require "flywow_result"
 local socket = require "skynet.socket"
+local gateway_handshake = require "flywow_gateway_handshake"
 local gateway_tcp = require "flywow_gateway_tcp"
 local websocket = require "http.websocket"
 
@@ -35,7 +36,7 @@ function M.detach_connection(module_state, connection, reason)
     -- 在底层关闭之前移除超时项、释放握手资源并摘除连接索引。
     connection.closed = true
     module_state.timeout_heap:remove(connection)
-    module_state.handshake_module.close(connection.handshake)
+    gateway_handshake.close(connection.handshake)
     module_state.connections[connection.connection_id] = nil
     if connection.transport == "websocket" then
         module_state.connections_by_fd[connection.fd] = nil
