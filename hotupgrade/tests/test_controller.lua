@@ -361,6 +361,7 @@ scenarios['matching'] = function()
     assert(c:handle_command("register", {module_paths = {}, has_service_update = false}, 10).code == "HU_DUPLICATE_SERVICE")
     assert(c:handle_command("register", {module_paths = {}, has_service_update = 1}, 30).code == "HU_INVALID_OPTIONS")
     -- 登记集合只接受非空文件路径与 true；非法集合不能进入目标元数据。
+    assert(c:handle_command("register", {module_paths = {"lualib/a.lua"}, has_service_update = false}, 30).code == "HU_INVALID_OPTIONS")
     assert(c:handle_command("register", {module_paths = {["lualib/a.lua"] = false}, has_service_update = false}, 30).code == "HU_INVALID_OPTIONS")
     assert(c:handle_command("register", {module_paths = {[""] = true}, has_service_update = false}, 30).code == "HU_INVALID_OPTIONS")
 
@@ -867,20 +868,23 @@ scenarios['resources'] = function()
 
     local deployment = ordered -- 用于逐项注入正式文件部署故障的 Controller。
     assert(managed_register(deployment, metadata, 104).ok)
-    module_state.file_contents = {["lualib/test_worker_logic.lua"] = "old"}
-    module_state.injected_file_failure = "service/z_blocked.lua"
-    module_state.operations = {}
-    assert(publish(deployment, {path = "deploy_failure"}).ok)
-    module_state.pending_control_coroutines[#module_state.pending_control_coroutines]()
-    assert(lifecycle_status(deployment).phase == "IDLE" and deployment.last_batch.phase == "ABORTED")
-    assert(module_state.file_contents["lualib/test_worker_logic.lua"] == "old")
-    assert(module_state.file_contents["lualib/a_added.lua"] == nil)
-    assert(module_state.last_control_command_by_service_handle[104] == "abort")
-    -- 只恢复前两个成功替换的文件，逆序执行；失败项仅尝试写入一次。
-    assert(table.concat(module_state.operations, ",") ==
-        "101:prepare,102:prepare,103:prepare,104:prepare,file:lualib/a_added.lua,file:lualib/test_worker_logic.lua,"
-        .. "file:service/z_blocked.lua,file:lualib/test_worker_logic.lua,file:lualib/a_added.lua,cache,"
-        .. "104:abort,103:abort,102:abort,101:abort")
+    -- 空文件和非空文件都应原样恢复，只有本批新增的文件才应删除。
+    for _, original in ipairs({"", "old"}) do
+        module_state.file_contents = {["lualib/test_worker_logic.lua"] = original}
+        module_state.injected_file_failure = "service/z_blocked.lua"
+        module_state.operations = {}
+        assert(publish(deployment, {path = "deploy_failure"}).ok)
+        module_state.pending_control_coroutines[#module_state.pending_control_coroutines]()
+        assert(lifecycle_status(deployment).phase == "IDLE" and deployment.last_batch.phase == "ABORTED")
+        assert(module_state.file_contents["lualib/test_worker_logic.lua"] == original)
+        assert(module_state.file_contents["lualib/a_added.lua"] == nil)
+        assert(module_state.last_control_command_by_service_handle[104] == "abort")
+        -- 只恢复前两个成功替换的文件，逆序执行；失败项仅尝试写入一次。
+        assert(table.concat(module_state.operations, ",") ==
+            "101:prepare,102:prepare,103:prepare,104:prepare,file:lualib/a_added.lua,file:lualib/test_worker_logic.lua,"
+            .. "file:service/z_blocked.lua,file:lualib/test_worker_logic.lua,file:lualib/a_added.lua,cache,"
+            .. "104:abort,103:abort,102:abort,101:abort")
+    end
     module_state.injected_file_failure = nil
     -- 文件准备和缓存清理失败均保留具体诊断；恢复失败只报告错误，不阻止后续发布。
     module_state.injected_read_failure = "lualib/test_worker_logic.lua"

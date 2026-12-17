@@ -488,6 +488,18 @@ local extra = package.loaded.hotupgrade_test_result.call(hotupgrade.require, "ho
 assert(extra.value() == 1 and begin_count == declarations_before + 1 and next(permits) == nil)
 assert(package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_extra") == extra and begin_count == declarations_before + 1)
 assert(package.loaded["lualib.hotupgrade_extra"] == extra)
+
+-- 双缓存命中时也不得覆盖其他加载器占用的别名。
+package.preload["lualib.hotupgrade_extra"] = function() return {} end
+local conflict = hotupgrade.require("hotupgrade_extra")
+assert(not conflict.ok and conflict.code == "HU_DUPLICATE_MODULE")
+package.preload["lualib.hotupgrade_extra"] = nil
+
+-- 别名丢失后应复用原导出表，不能再次向 Controller 申请许可。
+package.loaded["lualib.hotupgrade_extra"] = nil
+assert(package.loaded.hotupgrade_test_result.call(hotupgrade.require, "hotupgrade_extra") == extra)
+assert(package.loaded["lualib.hotupgrade_extra"] == extra and begin_count == declarations_before + 1)
+
 local original_value = extra.value -- extra 模块加载前保存的业务字段值。
 assert(target_control("prepare", 7).ok)
 -- 候选代码验证首次 require 的参数，然后安装不同的业务函数。
