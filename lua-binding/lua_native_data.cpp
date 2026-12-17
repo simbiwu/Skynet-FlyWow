@@ -151,11 +151,7 @@ LuaNativeDataUserdata *readProxy(lua_State *state, int index)
         throw "NativeData userdata required";
     }
     // [S] -> [S, alive] -> [S]，读取 uservalue 后必须弹出，即使其不存在。
-    const int  marker_type = lua_getiuservalue(state, index, 1); // 构造标记必须为 boolean。
-    const bool alive       = marker_type == LUA_TBOOLEAN &&
-                       lua_toboolean(state, -1) != 0; // placement-new 是否完成且尚未析构。
-    lua_pop(state, 1);
-    if (!alive)
+    if (!detail::userdataAlive(state, index))
     {
         throw kExpired;
     }
@@ -448,11 +444,7 @@ int __gc(lua_State *state) noexcept
     {
         return 0;
     }
-    const int  marker_type = lua_getiuservalue(state, 1, 1); // 拒绝非 boolean 的伪造构造标记。
-    const bool alive       = marker_type == LUA_TBOOLEAN &&
-                       lua_toboolean(state, -1) != 0; // Lua 存储中的一次性构造标记。
-    lua_pop(state, 1);
-    if (alive)
+    if (detail::userdataAlive(state, 1))
     {
         lua_pushboolean(state, 0);
         lua_setiuservalue(state, 1, 1);

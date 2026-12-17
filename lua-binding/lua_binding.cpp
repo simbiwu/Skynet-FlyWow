@@ -3,9 +3,29 @@
 #include "lua_binding.h"
 #include "lua_table.h"
 #include <cstring>
+#include <string_view>
 
 namespace flywow_lua_binding
 {
+namespace
+{
+// 仅借用诊断字节，两个入口都在调用前确定栈基线。Lua 复制完整内容，包括内嵌零字节。
+/// @param state 当前 Lua 回调的栈。
+/// @param code 稳定错误码。
+/// @param message 诊断文本，仅在本次压栈期间借用。
+/// @return 在原栈顶追加 nil 和错误表，返回结果数 2。
+int pushErrorResult(lua_State *state, std::string_view code, std::string_view message)
+{
+    lua_pushnil(state);
+    lua_createtable(state, 0, 2);
+    lua_pushlstring(state, code.data(), code.size());
+    lua_setfield(state, -2, "code");
+    lua_pushlstring(state, message.data(), message.size());
+    lua_setfield(state, -2, "message");
+    return 2;
+}
+} // namespace
+
 namespace detail
 {
 // 原生回调已退出并销毁局部对象后，才清空参数栈并尝试构造 Lua 错误结果。
@@ -14,15 +34,7 @@ int callbackFailure(lua_State *state, const char *message)
     // 实际 Native 函数及异常对象均已析构，才允许使用 Lua 的最终错误出口。
     lua_settop(state, 0);
 
-    // 此处没有需要析构的 C++ 局部对象；Lua 分配失败直接走 Lua 错误出口。
-    // [] -> [nil, error_table]；诊断字段复制进 Lua，不借用 Native 对象。
-    lua_pushnil(state);
-    lua_createtable(state, 0, 2);
-    lua_pushliteral(state, "INTERNAL_ERROR");
-    lua_setfield(state, -2, "code");
-    lua_pushstring(state, message);
-    lua_setfield(state, -2, "message");
-    return 2;
+    return pushErrorResult(state, "INTERNAL_ERROR", message);
 }
 
 // 严格读取 boolean 参数；保留 false 作为有效值，只有类型不符才写入失败原因。
@@ -157,32 +169,18 @@ const std::string &LuaBinding::errorCode() const
 // 直接构造 nil/error；Lua 复制诊断文本，返回值不借用 Binding 的字符串。
 int LuaBinding::pushError()
 {
-    lua_pushnil(state_);
-    lua_createtable(state_, 0, 2);
     if (error_code_.empty())
     {
-        lua_pushliteral(state_, "INTERNAL_ERROR");
-        lua_setfield(state_, -2, "code");
-        lua_pushliteral(state_, "no recorded Binding error");
+        return pushErrorResult(state_, "INTERNAL_ERROR", "no recorded Binding error");
     }
-    else
-    {
-        lua_pushlstring(state_, error_code_.data(), error_code_.size());
-        lua_setfield(state_, -2, "code");
-        lua_pushlstring(state_, error_message_.data(), error_message_.size());
-    }
-    lua_setfield(state_, -2, "message");
-    return 2;
+    return pushErrorResult(state_, error_code_, error_message_);
 }
 
-int LuaBinding::pushError(const std::string &code, const std::string &message)
+int LuaBinding::pushError(std::string code, std::string message)
 {
-    // 先复制以支持调用者传入 errorCode() 本身。
-    const std::string code_copy(code); // 先复制错误码，避免 setError 写入时失效。
-    const std::string message_copy(message); // 同理保护引用当前 message 成员的调用。
-
-    // 先写入独立副本，再复用统一的错误结果构造流程。
-    setError(code_copy, message_copy);
+    // 两个参数在写入前已独立持有，即使调用方传入 errorCode() 也不会被覆盖。
+    error_code_ = std::move(code);
+    error_message_ = std::move(message);
     return pushError();
 }
 
@@ -213,13 +211,6 @@ void LuaBinding::newTable(LuaTable &output)
 {
     lua_newtable(state_);
     output = LuaTable(this, luaL_ref(state_, LUA_REGISTRYINDEX));
-}
-
-// 使用 Lua truthiness 读取已验证栈槽；Lua 的任意值都可读，不产生类型失败。
-bool LuaBinding::readTruthAt(int index, bool &output)
-{
-    output = lua_toboolean(state_, index) != 0;
-    return true;
 }
 
 // 将本 Binding 创建的 LuaTable 句柄所引用的原表压栈；拒绝无效或属于其他 Binding 的句柄。
@@ -359,24 +350,24 @@ bool LuaBinding::allocateUserdata(const std::string &name, std::size_t bytes, vo
 }
 
 // 每次读取验证类型与存活状态；首次读取才建立当前 Binding 的强引用。
-void *LuaBinding::checkUserdata(int index, const std::string &name)
+void *LuaBinding::checkUserdata(int index, const std::string &name, std::size_t expected_size)
 {
     // 固定负索引，元表和 uservalue 检查会短暂压栈。
     index = lua_absindex(state_, index);
-    void *object = luaL_testudata(state_, index, name.c_str()); // 精确类型对应的 Lua-owned 存储。
+    // light userdata 也可能共享元表，但没有可读取的 uservalue。
+    if (lua_type(state_, index) != LUA_TUSERDATA || lua_rawlen(state_, index) != expected_size)
+    {
+        setError("INVALID_ARGUMENT", "value must be full userdata of the expected size");
+        return nullptr;
+    }
+    void *object = luaL_testudata(state_, index, name.c_str());
     if (!object)
     {
-        setError("INVALID_ARGUMENT", lua_type(state_, index) != LUA_TUSERDATA
-                     ? "value must be full userdata with the registered metatable"
-                     : "value must be userdata with the registered metatable");
+        setError("INVALID_ARGUMENT", "value must be userdata with the registered metatable");
         return nullptr;
     }
 
-    // uservalue 1 表示对象构造完成且尚未析构；读取后弹出标记。
-    const int type = lua_getiuservalue(state_, index, 1); // 构造标记的实际 Lua 类型。
-    const bool alive = type == LUA_TBOOLEAN && lua_toboolean(state_, -1); // 当前对象存活状态。
-    lua_pop(state_, 1);
-    if (!alive)
+    if (!detail::userdataAlive(state_, index))
     {
         setError("INVALID_ARGUMENT", "userdata has already been finalized");
         return nullptr;

@@ -23,10 +23,7 @@ class LuaTable
     /// @return 读取成功 true；无效句柄、类型或 Lua 操作错误 false。
     template <typename Key, typename T> bool readValue(const Key &key, T &output) const
     {
-        if (!valid())
-            return false;
-        detail::StackRestore stack(binding_->state_);
-        return readField(key) && binding_->readAt(-1, output);
+        return readField(key, [this, &output] { return binding_->readAt(-1, output); });
     }
 
     // 子表直接在同一次字段读取中建立引用；失败不覆盖 output。
@@ -35,19 +32,13 @@ class LuaTable
     /// @return 读取成功 true；失败 false，保持输出。
     template <typename Key> bool readTable(const Key &key, LuaTable &output) const
     {
-        if (!valid())
-            return false;
-        detail::StackRestore stack(binding_->state_);
-        return readField(key) && binding_->readTableAt(-1, output);
+        return readField(key, [this, &output] { return binding_->readTableAt(-1, output); });
     }
 
     /// 只判断字段是否 nil；非 nil 或无效句柄均返回 false，不代替读取结果检查。
     template <typename Key> bool isNil(const Key &key) const
     {
-        if (!valid())
-            return false;
-        detail::StackRestore stack(binding_->state_);
-        return readField(key) && lua_isnil(binding_->state_, -1);
+        return readField(key, [this] { return lua_isnil(binding_->state_, -1); });
     }
 
     // Lua 真值：nil/false 为假；0 和空串为真。
@@ -56,10 +47,12 @@ class LuaTable
     /// @return 字段读取成功 true；无效句柄或 Lua 操作失败 false。
     template <typename Key> bool readTruth(const Key &key, bool &output) const
     {
-        if (!valid())
-            return false;
-        detail::StackRestore stack(binding_->state_);
-        return readField(key) && binding_->readTruthAt(-1, output);
+        return readField(key,
+                         [this, &output]
+                         {
+                             output = lua_toboolean(binding_->state_, -1) != 0;
+                             return true;
+                         });
     }
 
     /// 读取可选标量字段；省略或 nil 时保留调用方默认值，显式值按 readValue 转换。
@@ -68,12 +61,9 @@ class LuaTable
     /// @return 缺省或读取成功为 true；句柄或字段类型、范围错误时为 false。
     template <typename Key, typename T> bool readOptionalValue(const Key &key, T &output) const
     {
-        if (!valid())
-        {
-            return false;
-        }
-        detail::StackRestore stack(binding_->state_);
-        return readField(key) && (lua_isnil(binding_->state_, -1) || binding_->readAt(-1, output));
+        return readField(
+            key, [this, &output]
+            { return lua_isnil(binding_->state_, -1) || binding_->readAt(-1, output); });
     }
 
     /// 读取可选子表；同一次查找决定保留默认句柄或接管子表引用。
@@ -82,13 +72,9 @@ class LuaTable
     /// @return 字段为 nil 或取得子表为 true；显式值不是 table 或句柄无效时为 false。
     template <typename Key> bool readOptionalTable(const Key &key, LuaTable &output) const
     {
-        if (!valid())
-        {
-            return false;
-        }
-        detail::StackRestore stack(binding_->state_);
-        return readField(key) &&
-               (lua_isnil(binding_->state_, -1) || binding_->readTableAt(-1, output));
+        return readField(
+            key, [this, &output]
+            { return lua_isnil(binding_->state_, -1) || binding_->readTableAt(-1, output); });
     }
 
     /// 读取可选字段的 Lua 真值；nil 保留默认值，显式 false 覆盖默认值。
@@ -97,13 +83,15 @@ class LuaTable
     /// @return 缺省或读取成功为 true；句柄或 key 不合法时为 false。
     template <typename Key> bool readOptionalTruth(const Key &key, bool &output) const
     {
-        if (!valid())
-        {
-            return false;
-        }
-        detail::StackRestore stack(binding_->state_);
-        return readField(key) &&
-               (lua_isnil(binding_->state_, -1) || binding_->readTruthAt(-1, output));
+        return readField(key,
+                         [this, &output]
+                         {
+                             if (!lua_isnil(binding_->state_, -1))
+                             {
+                                 output = lua_toboolean(binding_->state_, -1) != 0;
+                             }
+                             return true;
+                         });
     }
 
     // 转换在当前 C++ 作用域完成。共享表 raw 写入由单独的保护调用捕获。
@@ -159,10 +147,8 @@ class LuaTable
     template <typename Key, typename T>
     bool readUserdata(const Key &key, const std::string &name, T *&output) const
     {
-        if (!valid())
-            return false;
-        detail::StackRestore stack(binding_->state_);
-        return readField(key) && binding_->readUserdataAt(-1, name, output);
+        return readField(key, [this, &name, &output]
+                         { return binding_->readUserdataAt(-1, name, output); });
     }
 
   private:
@@ -184,11 +170,15 @@ class LuaTable
     /// @return 无返回值；空句柄可重复调用。
     void reset() noexcept;
 
-    /// 直接 raw 读取字段，不执行元方法；调用方用 StackRestore 恢复临时栈。
+    /// 一次 raw 查找后在栈顶读取字段。无效句柄没有可用的 State，须在创建栈守卫前返回。
     /// @param key 要读取的整数或字符串字段名。
-    /// @return 成功时栈顶留下字段值；key 转换失败时记录诊断并返回 false。
-    template <typename Key> bool readField(const Key &key) const
+    /// @param reader 只在字段位于栈顶时同步执行，返回转换结果或查询结果。
+    /// @return 句柄无效或键转换失败为 false，否则返回 reader 的结果；退出时恢复栈顶。
+    template <typename Key, typename Reader> bool readField(const Key &key, Reader reader) const
     {
+        if (!valid())
+            return false;
+        detail::StackRestore stack(binding_->state_);
         static_assert((std::is_integral_v<Key> && !std::is_same_v<Key, bool>) ||
                       std::is_convertible_v<const Key &, std::string>);
         push();
@@ -200,7 +190,7 @@ class LuaTable
         }
         // [原栈, table, key] -> [原栈, table, value]，不触发 __index。
         lua_rawget(binding_->state_, -2);
-        return true;
+        return reader();
     }
 
     LuaBinding *binding_   = nullptr;   // 借用所属回调，不能晚于 Binding 销毁。

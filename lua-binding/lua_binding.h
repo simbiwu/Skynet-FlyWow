@@ -43,6 +43,18 @@ union UserdataAlignment
 /// @return 成功构造错误结果时返回 2；Lua 也无法构造错误结果时调用 lua_error。
 int callbackFailure(lua_State *state, const char *message);
 
+// 仅在调用方已确认 full userdata 和类型身份后使用。缺少标记时 Lua 也会压入 nil。
+/// @param state 当前回调的 Lua State。
+/// @param index 已确认的 userdata 槽位或 upvalue 索引。
+/// @return 仅构造完成且未析构时为 true，返回前恢复栈顶。
+inline bool userdataAlive(lua_State *state, int index) noexcept
+{
+    const int type = lua_getiuservalue(state, index, 1);
+    const bool alive = type == LUA_TBOOLEAN && lua_toboolean(state, -1);
+    lua_pop(state, 1);
+    return alive;
+}
+
 // 普通接口退出时恢复临时栈；最终返回值由 returnValues 显式留给 Lua。
 class StackRestore
 {
@@ -360,11 +372,11 @@ class LuaBinding
     /// @return 正常完成返回 2；OOM 行为交由运行时和宿主处理。
     int pushError();
 
-    /// 先复制并记录本次错误，再返回 nil、错误表；支持 message/code 引用当前诊断成员。
+    /// 按值接收并移入本次诊断，再返回 nil、错误表；支持 message/code 引用当前诊断成员。
     /// @param code 稳定错误码，交给 Lua 调用方作程序化判断。
     /// @param message 面向日志或调试的诊断文本，不作为机器协议。
     /// @return 正常完成返回 2；C++ 意外异常由注册入口处理，OOM 交由运行时和宿主处理。
-    int pushError(const std::string &code, const std::string &message);
+    int pushError(std::string code, std::string message);
 
     /// 只更新本回调诊断，不压栈；业务 parser 失败时供上层 pushError 使用。
     /// @param code 本次失败的稳定错误码；成功调用不会自动清除旧诊断。
@@ -453,10 +465,6 @@ class LuaBinding
     /// @return 不产生 Lua 返回值；伪造对象、类型不符或已清理时安全地不做处理。
     template <typename T> static int collectUserdata(lua_State *state) noexcept
     {
-        /*
-            Lua 把待回收对象放在参数 1；创建 userdata 时，第一个 uservalue 用作构造完成标记。
-            lua_getiuservalue 总会压入一项：标记缺失时压入 nil，因此读取后也要弹掉这一项。
-        */
         // 只有带本类型注册元表的 full userdata 才能析构；普通 table 也可能挂上相同元表，必须排除。
         if (lua_type(state, 1) != LUA_TUSERDATA || lua_rawlen(state, 1) != sizeof(T) ||
             lua_getmetatable(state, 1) == 0)
@@ -466,22 +474,12 @@ class LuaBinding
         const bool correct_type = lua_rawequal(state, -1, lua_upvalueindex(1)) != 0;
         lua_pop(state, 1);
 
-        if (!correct_type)
+        if (!correct_type || !detail::userdataAlive(state, 1))
         {
             return 0;
         }
 
-        // 元表身份通过后才读取 alive 标记，避免访问其他类型的 uservalue。
-        const int state_type = lua_getiuservalue(state, 1, 1);
-        if (state_type != LUA_TBOOLEAN || lua_toboolean(state, -1) == 0)
-        {
-            // 标记缺失、类型不符或已经为 false 时不调用析构函数；先移除刚读取的标记，再无返回值退出。
-            lua_pop(state, 1);
-            return 0;
-        }
-
-        // 先把构造完成标记改为 false，再调用析构函数，避免重复进入 __gc 时二次析构。
-        lua_pop(state, 1);
+        // 先清除标记再析构，避免重复进入 __gc 时二次析构。
         lua_pushboolean(state, 0);
         lua_setiuservalue(state, 1, 1);
 
@@ -571,7 +569,7 @@ class LuaBinding
     /// @return 类型正确且 userdata 存活为 true；否则记录诊断并返回 false。
     template <typename T> bool readUserdataAt(int index, const std::string &name, T *&output)
     {
-        void *object = checkUserdata(index, name); // 由 Lua userdata 持有、当前回调只借用的 T 存储地址。
+        void *object = checkUserdata(index, name, sizeof(T)); // 由 Lua userdata 持有、当前回调只借用的 T 存储地址。
         if (!object)
             return false;
         output = static_cast<T *>(object);
@@ -594,12 +592,6 @@ class LuaBinding
     /// @return 引用建立成功为 true；类型或 Lua 操作失败为 false。
     bool readTableAt(int index, LuaTable &output);
 
-    // 按 Lua 真值读取已确认的槽位；结果写入 output，不改变栈。
-    /// @param index 已确认的 Lua 值栈槽。
-    /// @param output 接收 Lua truthiness；nil/false 为 false，其余值为 true。
-    /// @return 总是 true；此读取不产生类型错误。
-    bool readTruthAt(int index, bool &output);
-
     // 托管析构闭包的元表字段保护；以精确元表身份拒绝替换 __gc，临时栈值在返回前清除。
     /// @param state 当前操作借用的 Lua State。
     /// @param table_index 要写入字段的目标 table 栈槽。
@@ -617,8 +609,9 @@ class LuaBinding
     // 检查指定参数的 userdata 类型与 alive 标记，并由当前 Binding 持有它直到回调结束。
     /// @param index 已确认的参数槽或 upvalue 伪索引。
     /// @param name 当前 Lua State 中注册的精确元表名。
+    /// @param expected_size 调用方所读 C++ 类型的存储字节数。
     /// @return 成功返回本回调借用的对象地址；失败返回 nullptr 并记录诊断。
-    void *checkUserdata(int index, const std::string &name);
+    void *checkUserdata(int index, const std::string &name, std::size_t expected_size);
 
     // 为当前 Lua State 注册具名元表、受控 __gc 闭包和 methods 索引表；返回时恢复入口栈高度。
     /// @param state 正在加载模块的 Lua State。

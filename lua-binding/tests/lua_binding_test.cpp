@@ -657,6 +657,53 @@ struct StateDeleter
     }
 };
 
+// 同一元表不能证明对象布局正确。两种错误输入都必须在读取对象、建立强引用之前被拒绝。
+/// @param state 已注册 Tiny 的独立测试 State，测试结束后还原栈和 light userdata 元表。
+void testUserdataLayout(lua_State *state)
+{
+    LuaBinding binding(state);
+    const int top = lua_gettop(state);
+    Tiny *output = nullptr;
+
+    // light userdata 的元表由同类值共享，本用例临时借用 State 地址作为非空指针。
+    lua_pushlightuserdata(state, state);
+    require(!lua_getmetatable(state, -1), "unexpected light userdata metatable");
+    luaL_setmetatable(state, kTiny);
+    require(!binding.readUserdata(-1, kTiny, output) && output == nullptr &&
+            binding.errorCode() == "INVALID_ARGUMENT" && lua_gettop(state) == top + 1,
+            "light userdata with matching metatable accepted");
+    lua_pushnil(state);
+    lua_setmetatable(state, -2);
+    lua_pop(state, 1);
+
+    // 同名元表且 alive 为真，但没有匹配的 T 对象。回收入口也须拒绝错误的存储大小。
+    lua_newuserdatauv(state, sizeof(Tiny) + 1, 1);
+    luaL_setmetatable(state, kTiny);
+    lua_pushboolean(state, 1);
+    lua_setiuservalue(state, -2, 1);
+    require(!binding.readUserdata(-1, kTiny, output) && output == nullptr &&
+            binding.errorCode() == "INVALID_ARGUMENT" && lua_gettop(state) == top + 1,
+            "wrong-sized userdata accepted");
+    lua_pop(state, 1);
+}
+
+// 同一诊断成员既是旧值来源又会被本次写入覆盖，必须在覆盖前保存完整字节。
+/// @param state 本用例独占的测试栈，退出时弹出错误结果和消息字段。
+void testErrorAlias(lua_State *state)
+{
+    LuaBinding binding(state);
+    const int top = lua_gettop(state);
+    const std::string original("first\0second", 12);
+    binding.setError(original, "previous");
+    require(binding.pushError("NEW_CODE", binding.errorCode()) == 2, "wrong error result count");
+    require(lua_gettop(state) == top + 2 && lua_isnil(state, -2) && binding.errorCode() == "NEW_CODE",
+            "wrong error stack or code");
+    lua_getfield(state, -1, "message");
+    std::string message;
+    require(binding.readValue(-1, message) && message == original, "aliased message lost bytes");
+    lua_pop(state, 3);
+}
+
 // 创建独立 State 并注册测试模块；environment 由测试栈持有，必须晚于 State 销毁。
 std::unique_ptr<lua_State, StateDeleter> createState(TestEnvironment *environment)
 {
@@ -873,6 +920,8 @@ int main()
         TestEnvironment second_env;             // 第二个 State 的计数 owner，生命周期覆盖 second。
         auto first  = createState(&first_env);  // 先执行完整测试的 State，不与其他线程共享。
         auto second = createState(&second_env); // 验证隔离与 lua_close 析构的独立 State。
+        testUserdataLayout(first.get());
+        testErrorAlias(first.get());
         runScript(first.get(), kScalarTests);
         runScript(first.get(), kTableTests);
         runScript(first.get(), kUserdataTests);
