@@ -13,6 +13,7 @@ local next_handle = 10 -- Worker 创建时分配的可区分 handle。
 local now_tick = 0 -- 所有 Service 使用的单调 Tick，每 Tick 为 10ms。
 local fail_worker_start = false -- 下一次启动时注入 Codec 初始化失败。
 local accept_failure -- 仅模拟 accept_client 未入队，后续业务发送不受影响。
+local fail_listener_close = false -- 模拟监听关闭抛错，检查首次 stop 能否取得完整清理结果。
 local listener_closes = 0 -- 每次启动独占监听 fd，失败或取消时只能关闭一次。
 local pause_stage -- 指定启动等待点，测试显式恢复协程。
 local awakened -- stop 等待 start 交回资源时的唤醒对象。
@@ -146,6 +147,9 @@ create_service = function(handle, filename)
     socket.close = function(fd)
         if fd == 100 then
             listener_closes = listener_closes + 1
+            if fail_listener_close then
+                error("listener close failed")
+            end
         end
         socket.close_fd(fd)
     end
@@ -364,12 +368,22 @@ for index, stage in ipairs({"create", "initialize", "listen", "start_listener"})
     end)
     assert(coroutine.resume(stopper))
     assert(stop_result == nil and coroutine.status(stopper) == "suspended")
+    -- 绑定完成时注入关闭失败，另一处已绑定的 start_listener 等待点保留正常清理用例。
+    fail_listener_close = stage == "listen"
     pause_stage = nil
     assert(coroutine.resume(starter))
     assert(not start_result.ok and start_result.code == "GATEWAY_START_INTERRUPTED")
     assert(awakened == stopper)
     assert(coroutine.resume(stopper))
-    assert(stop_result.ok and coroutine.status(stopper) == "dead")
+    assert(coroutine.status(stopper) == "dead" and services[next_handle].exited)
+    if fail_listener_close then
+        assert(not stop_result.ok and stop_result.code == "GATEWAY_STOP_CLOSE_FAILED")
+        assert(stop_result.details.close_error_count == 1 and stop_result.details.closed_connections == 0)
+        assert(stop_result.message:find("listener close failed", 1, true))
+        fail_listener_close = false
+    else
+        assert(stop_result.ok)
+    end
     local bound = stage == "listen" or stage == "start_listener"
     assert(listener_closes == (bound and 1 or 0))
 end
@@ -402,6 +416,8 @@ local stopping = coroutine.create(function()
 end)
 local paused, first_fd = coroutine.resume(stopping)
 assert(paused and closed[first_fd])
+local repeated = dispatch(200, 8, 1, "stop")
+assert(repeated.ok and repeated.value.closed_connections == 0 and coroutine.status(stopping) == "suspended")
 local other_fd = first_fd == 30 and 31 or 30 -- 在首次关闭恢复前从索引删除的另一条连接。
 worker.ws.close(other_fd)
 pause_stage = nil
@@ -410,6 +426,21 @@ assert(resumed and summary.ok and summary.value.closed_connections == 2)
 for fd = 30, 32 do
     assert(fd == other_fd or closed[fd])
 end
+drain()
+
+-- 正常停机时监听关闭失败也要摘除已接管的连接，重复停止不能再次关闭监听。
+create_service(202, "gateway/service/flywow_gateway.lua")
+assert(dispatch(202, 8, 1, "start", config).ok)
+accepts(33, "shutdown")
+drain()
+listener_closes = 0
+fail_listener_close = true
+local failed_stop = dispatch(202, 8, 1, "stop")
+fail_listener_close = false
+assert(not failed_stop.ok and failed_stop.code == "GATEWAY_STOP_CLOSE_FAILED")
+assert(failed_stop.details.close_error_count == 1 and failed_stop.details.closed_connections == 1)
+assert(closed[33] and services[next_handle].exited)
+assert(dispatch(202, 8, 1, "stop").value.closed_connections == 0 and listener_closes == 1)
 drain()
 
 -- 按真实 Worker 的读协程推进模拟时钟，检查头和正文分别计时、空闲上限与关闭后的迟到读取。

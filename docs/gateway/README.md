@@ -79,6 +79,10 @@ registry 由构建阶段根据 CommandId 和消息定义生成，Codec 初始化
 - 只有 XxxRequest：单向请求命令
 - 只有 XxxResponse：服务端主动下发命令
 
+## Native 握手与传输结果
+
+Native 的 `create_context`、`verify` 和 `close` 均返回 FlyWowResult。创建成功时取得 context 和 challenge，验证成功时取得 SERVER_READY 字节串。传输层 `write_frame` 返回 FlyWowResult，写入失败码为 `TRANSPORT_WRITE_FAILED`。
+
 ## 传输失败
 
 Gateway 只处理本地传输结果：
@@ -92,7 +96,7 @@ Gateway 不按请求条数维护每秒接纳窗口，也不根据全实例请求
 
 ## 接纳与配置
 
-宿主必须显式提供正整数 `max_clients`。Listener 从分派给 Worker 之前开始占用配额，握手中的连接也占用配额。达到上限时拒绝新连接。Worker 摘除连接后通知 Listener 归还配额。`worker_count` 缺省取当前 Skynet Node 的 `thread`，显式配置范围为 1 到 `thread`。
+宿主必须显式提供正整数 `max_clients`。Listener 从分派给 Worker 之前开始占用配额，握手中的连接也占用配额。达到上限时拒绝新连接。若 `accept_client` 投递立即失败，Listener 删除路由、归还配额并关闭尚未接管的 fd。投递成功只表示消息已入队，之后由 Worker 摘除连接时通知 Listener 归还配额。`worker_count` 缺省取当前 Skynet Node 的 `thread`，显式配置范围为 1 到 `thread`。
 
 监听使用 socket.listen(host, port)，backlog 由固定 Skynet 默认处理（当前为 32）。TCP/WS 共用 65535 字节业务 Envelope 上限，不提供帧长配置。三项超时继续以毫秒配置，均校验为正整数，不施加额外的时钟周期上限。
 
@@ -112,6 +116,8 @@ connection_id=0 的广播只作用于当前 Gateway 实例。每个 Worker 编�
 
 `start` 仅接受 `created` 状态。宿主配置校验失败时仍处于 `created`，可以修正配置后重试。配置通过后进入 `starting`，依次创建并初始化 Worker，随后绑定并启动监听。Worker 创建、初始化或监听失败时，Listener 尝试回收本轮已创建的资源，进入 `stopped`。再次启动需要创建新的 Listener 实例。
 
+启动期间收到首次 `stop` 时，启动协程负责关闭已绑定的监听 fd 并停止本轮创建的 Worker。`start` 返回原始启动错误或 `GATEWAY_START_INTERRUPTED`，等待中的 `stop` 返回清理结果。
+
 ## 关闭连接
 
 业务通过 close 请求关闭指定连接。Gateway 校验当前 gateway_epoch 和 connection_id，先摘除连接，再关闭底层 TCP/WebSocket。关闭不取消 Battle 已经接纳的业务操作。
@@ -119,6 +125,8 @@ connection_id=0 的广播只作用于当前 Gateway 实例。每个 Worker 编�
 宿主调用 Gateway 的 stop RPC 时，首个调用负责关闭监听与全部活动连接；Socket 关闭可能 yield，期间到达的重复 stop 立即成功返回 closed_connections=0，不等待或共享首次结果；此返回不表示首次停止已完成。停止完成后的重复调用返回成功且 `closed_connections=0`。
 
 `closed_connections` 统计监听关闭之后，各 Worker 在本次 stop 中首次摘除并提交关闭的连接总数。此前已经由 TCP 会话、超时或回调摘除的连接不计入；底层关闭失败仍计入，并通过 `GATEWAY_STOP_CLOSE_FAILED` 的 details 返回计数，因此它不代表 transport 关闭成功数量。
+
+监听关闭抛错时仍会尝试停止全部 Worker。首次 `stop` 失败时，`details.close_error_count` 合计监听关闭、连接关闭和 Worker 停止 RPC 的错误次数，`message` 保留第一条诊断。
 
 ## 生成与验证
 
@@ -128,8 +136,8 @@ connection_id=0 的广播只作用于当前 Gateway 实例。每个 Worker 编�
 
 当前多 Worker 版本的本地接入与故障观察步骤见[源码实战教程](../../gateway/sample/从零掌握gateway.md)。
 
+独立 Lua 握手测试通过 `SKYNET_JEMALLOC` 指定宿主的 jemalloc 动态库，测试驱动仅在启动独立 Lua 子进程时设置 `LD_PRELOAD`。Skynet 已导出分配器符号，全局预加载另一份 jemalloc 会影响背压测试和真实服务。
+
 ## 双向 Proxy 的接入
 
 内部 Service 之间按消息命令区分方向。使用同一 Proxy 接收 Worker 请求与远端 Battle 回包时，Worker 入站使用 `send_data`，Battle 回包可使用宿主定义的 `send_response`。Proxy 将回包以 `send_data` 提交给 Gateway handle，避免按发送方 handle 推断方向。内部命令调整需要 Proxy 与 Battle 调用方一起部署。
-
-启动中的首次 stop 会等待 start 完成临时 Worker/fd 清理后才回复；重复 stop 的既有立即返回合同不变。Native create_context/verify/close 均返回 FlyWowResult，创建载荷为 context/challenge，verify 载荷为 SERVER_READY bytes。传输 write_frame 统一返回 FlyWowResult，失败码 TRANSPORT_WRITE_FAILED。

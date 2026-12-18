@@ -112,8 +112,8 @@ jobs:
         env:
           SKYNET_LUA: ${{ github.workspace }}/host/server/third_party/skynet/3rd/lua/lua
           SKYNET_LUACLIB: ${{ github.workspace }}/host/server/third_party/skynet-flywow/build/native
+          # 仅独立 Lua 握手驱动需要预加载 jemalloc。背压测试启动的 Skynet 已自带分配器。
           SKYNET_JEMALLOC: ${{ github.workspace }}/host/server/third_party/skynet/3rd/jemalloc/lib/libjemalloc.so.2
-          LD_PRELOAD: ${{ github.workspace }}/host/server/third_party/skynet/3rd/jemalloc/lib/libjemalloc.so.2
         run: python -m unittest discover -s gateway/tests -p 'test_*.py' -v
 
       - name: 运行独立 H5 Node SDK 测试

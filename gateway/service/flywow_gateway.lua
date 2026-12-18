@@ -21,14 +21,26 @@ local module_state =
 
 local module_handler = {}
 
---- 停止调用方交给本函数清理的 Worker；等待停止 RPC 时可能 yield。
+--- 启动回退和正常停止共用一次清理。关闭监听和等待 Worker 回复时可能让出协程。
+---@param listen_fd integer|nil 本轮已绑定的监听 fd，绑定前失败时为 nil。
 ---@param worker_handles integer[] 待停止的 Worker handle，按创建顺序排列。
 ---@return FlyWowResult<GatewayStopResult> 汇总各 Worker 的摘除数，失败时同时返回关闭错误数。
-local function stop_workers(worker_handles)
+local function stop_resources(listen_fd, worker_handles)
     local closed_connections = 0 -- 各 Worker 在本次停机中摘除并提交关闭的连接总数。
-    local error_count = 0 -- 统计连接关闭异常，以及无法取得停止 RPC 结果的 Worker。
+    local error_count = 0 -- 累计监听关闭、连接关闭及 Worker 停止 RPC 的异常次数。
     local first_error -- 首条错误诊断，供宿主排查。
 
+    -- 关闭监听失败也要继续停止全部 Worker，避免遗留已接管的连接。
+    if listen_fd then
+        local close_ok, close_error = pcall(socket.close, listen_fd)
+        if not close_ok then
+            error_count = 1
+            first_error = tostring(close_error)
+            skynet.error("GATEWAY_LISTENER_CLOSE_FAILED fd=", listen_fd, " error=", first_error)
+        end
+    end
+
+    -- 按创建顺序逆序停止，单个 Worker 失败不影响其余 Worker。
     for worker_index = #worker_handles, 1, -1 do
         local worker_handle = worker_handles[worker_index] -- 本次等待完成清理的 Worker。
         local call_ok, stop_result = pcall(skynet.call, worker_handle, "lua", "stop") -- 停止回复或 RPC 异常。
@@ -63,7 +75,7 @@ local function stop_workers(worker_handles)
             first_error,
             {
                 closed_connections = closed_connections, -- 有回复的 Worker 已摘除并提交关闭的总数。
-                close_error_count = error_count, -- 连接关闭异常和停止 RPC 异常的合计。
+                close_error_count = error_count, -- 监听关闭、连接关闭和停止 RPC 异常的合计。
             }
         )
     end
@@ -170,11 +182,12 @@ function module_handler.on_start(startup_config)
 
     local worker_handles = {} -- 本次启动创建的 Worker；监听就绪前由 start 负责回收。
 
-    --- 回收本次启动创建的 Worker，并将原失败结果交给宿主。清理可能 yield。
+    --- 回收本次启动取得的资源。start 保留原始错误，等待中的 stop 接收清理结果。
     ---@param failure FlyWowResult<nil> 导致本次启动失败的结果。
+    ---@param listen_fd? integer 已绑定但尚未交给运行阶段的监听 fd。
     ---@return FlyWowResult<nil> 原失败结果。
-    local function fail_start(failure)
-        local cleanup = stop_workers(worker_handles)
+    local function fail_start(failure, listen_fd)
+        local cleanup = stop_resources(listen_fd, worker_handles)
 
         if module_state.startup_waiter then
             module_state.startup_cleanup = cleanup
@@ -232,26 +245,24 @@ function module_handler.on_start(startup_config)
 
     -- socket.listen 可能 yield；如果 stop 已改变阶段，释放本协程仍拥有的 fd。
     if module_state.phase ~= "starting" then
-        pcall(socket.close, listen_fd)
         return fail_start(flywow_result.failure(
             "GATEWAY_START_INTERRUPTED",
             "gateway stopped while binding"
-        ))
+        ), listen_fd)
     end
 
     -- socket.start 等待驱动确认时 stop 可能介入。启动协程独占 fd，直到监听就绪。
     local start_ok, started_fd, start_error = pcall(socket.start, listen_fd, on_accept)
     local start_failed = not start_ok or started_fd ~= listen_fd
     if start_failed or module_state.phase ~= "starting" then
-        pcall(socket.close, listen_fd)
         if start_failed then
             local failure = start_ok and start_error or started_fd
-            return fail_start(flywow_result.failure("GATEWAY_LISTENER_START_FAILED", tostring(failure)))
+            return fail_start(flywow_result.failure("GATEWAY_LISTENER_START_FAILED", tostring(failure)), listen_fd)
         end
         return fail_start(flywow_result.failure(
             "GATEWAY_START_INTERRUPTED",
             "gateway stopped while starting listener"
-        ))
+        ), listen_fd)
     end
 
     -- 一次交付监听 fd 和 Worker 池，后续由 stop 统一回收。
@@ -293,55 +304,26 @@ function module_handler.on_stop()
     local was_starting = module_state.phase == "starting"
     module_state.phase = "stopping"
 
-    -- start 的局部资源仍由它清理；首次 stop 等待交接完成再确认。
+    local cleanup -- 首次 stop 只接收一次清理结果，启动协程和停止协程不会重复关闭同一批资源。
     if was_starting then
         module_state.startup_waiter = coroutine.running()
         skynet.wait(module_state.startup_waiter)
         module_state.startup_waiter = nil
-    end
-
-    -- 关闭监听 fd，阻止 Skynet 再把新连接交给本实例。
-    local listen_fd = module_state.listen_fd -- 先转成本地 owner，再从共享状态清空以防重复关闭。
-    module_state.listen_fd = nil
-    local close_error_count = 0 -- 本次停止时底层关闭失败的数量；用于让调用方识别未完成的资源释放。
-    local first_close_error = nil -- 第一条关闭诊断；只保留一条以免失败信息随连接数增长。
-    if listen_fd then
-        local close_ok, close_error = pcall(socket.close, listen_fd) -- Listener 关闭状态及原生异常诊断。
-        if not close_ok then
-            close_error_count = close_error_count + 1
-            first_close_error = tostring(close_error)
-        end
-    end
-
-    -- 等待 Worker 的停止回复前先取出池；关闭失败计入宿主收到的停止结果。
-    local worker_handles = module_state.worker_handles
-    module_state.worker_handles = {}
-    local worker_stop_result = module_state.startup_cleanup or stop_workers(worker_handles) -- 本轮 Worker 清理汇总，包含摘除数及可能的异常。
-    local detached_count -- 各 Worker 本次摘除的连接总数，失败结果也携带已清理数量。
-    if worker_stop_result.ok then
-        detached_count = worker_stop_result.value.closed_connections
+        cleanup = module_state.startup_cleanup
+        module_state.startup_cleanup = nil
     else
-        detached_count = worker_stop_result.details.closed_connections
-        close_error_count = close_error_count + worker_stop_result.details.close_error_count
-        first_close_error = first_close_error or worker_stop_result.message
+        -- 在首次让出协程前取走运行阶段的资源，后续接入由 stopping 阶段拒绝。
+        local listen_fd = module_state.listen_fd
+        local worker_handles = module_state.worker_handles
+        module_state.listen_fd = nil
+        module_state.worker_handles = {}
+        cleanup = stop_resources(listen_fd, worker_handles)
     end
 
-    -- 停止阶段会尽力关闭全部 fd；底层任一关闭失败都通过单一稳定错误返回。
+    -- Worker 已完成停止或报告错误，此实例不再接受出站路由。
     module_state.connection_workers = {}
     module_state.phase = "stopped"
-    if close_error_count > 0 then
-        return flywow_result.failure(
-            "GATEWAY_STOP_CLOSE_FAILED",
-            first_close_error --[[@as string]],
-            { close_error_count = close_error_count, closed_connections = detached_count }
-        )
-    else
-        return flywow_result.success(
-            {
-                closed_connections = detached_count, -- 本次首次摘除并提交关闭的连接总数。
-            }
-        )
-    end
+    return cleanup
 end
 
 --- 接管投递失败或 Worker 首次摘除连接时，归还 Listener 的路由和配额。
