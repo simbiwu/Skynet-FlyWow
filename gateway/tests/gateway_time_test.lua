@@ -5,7 +5,14 @@
 local root = assert(arg[1])
 package.path = root .. "/common/lualib/?.lua;" .. package.path
 
+-- 独立 Lua 进程没有 skynet.core。加载 common 前只提供时钟替身，避免生产代码为测试延迟加载依赖。
+package.loaded.skynet = {
+    now = function() return 0x100000009 end, -- 固定在跨过 32 位边界后的 tick。
+}
 local flywow_common = require "flywow_common"
+
+-- now_ms 应使用宿主提供的完整 tick 读数。
+assert(flywow_common.now_ms() == 0x100000009 * 10)
 
 -- 检查普通 tick 差和两个相同读数。
 assert(flywow_common.elapsed_ticks(100, 109) == 9)
